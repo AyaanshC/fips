@@ -102,27 +102,25 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from numpy.linalg import LinAlgError
-from scipy.linalg import cholesky, eigh, solve_triangular, svd
+from scipy.linalg import eigh, solve_triangular, svd
 from scipy.sparse.linalg import splu
 
+from fips._errors import _count, _positive
 from fips.linalg import (
     BlockDiagonalOperator,
-    DenseOperator,
     DiagonalOperator,
-    KroneckerOperator,
     LinearOperator,
     SparseOperator,
 )
 from fips.linalg.forms import _read_only
-from fips.linalg.kronecker import _KroneckerRoot
-from fips.methods.analytic import (
-    AnalyticOptions,
+from fips.linalg.kronecker import _KroneckerDraw
+from fips.methods._shared import (
     _above_roundoff,
     _eigen_weights,
     _information,
 )
 from fips.operator import Operator
-from fips.posterior import Posterior
+from fips.posterior import Posterior, _Pickled
 from fips.problem import Problem
 from fips.space import Space
 
@@ -200,7 +198,7 @@ class EnsembleOptions:
     """The seed of the members drawn when `members` is a number."""
 
     def __post_init__(self):
-        object.__setattr__(self, "gamma", AnalyticOptions(self.gamma).gamma)
+        object.__setattr__(self, "gamma", _positive(self.gamma, "gamma"))
         members = self.members
         if members is None:
             raise ValueError(
@@ -252,10 +250,7 @@ class EnsembleOptions:
                 "Localization needs both weights: localization= (state x "
                 "observations) and obs_localization= (observations x observations)."
             )
-        seed = self.seed
-        if not isinstance(seed, numbers.Integral) or isinstance(seed, bool) or seed < 0:
-            raise ValueError(f"seed must be a nonnegative integer, got {seed!r}.")
-        object.__setattr__(self, "seed", int(seed))
+        object.__setattr__(self, "seed", _count(self.seed, "seed", 0))
 
     def __repr__(self) -> str:
         """Return the options, with the shapes of the DataFrames and Operators instead of their values."""
@@ -276,7 +271,7 @@ class EnsembleOptions:
 
 
 @dataclass(frozen=True, eq=False)
-class Ensemble:
+class Ensemble(_Pickled):
     r"""
     The ensemble method's solution: the prior ensemble, its modeled observations, and the factors of the update.
 
@@ -531,16 +526,7 @@ class Ensemble:
 
     def __getstate__(self) -> dict:
         """Return the fields for a pickle or a copy, without the shared updated deviations."""
-        state = dict(self.__dict__)
-        state["shared"] = {}
-        return state
-
-    def __setstate__(self, state: dict) -> None:
-        """Restore from a pickle or a copy, the arrays read-only again."""
-        self.__dict__.update(state)
-        for value in state.values():
-            if isinstance(value, np.ndarray):
-                _read_only(value)
+        return super().__getstate__() | {"shared": {}}
 
 
 def _whiten(root: LinearOperator, X: np.ndarray, transpose: bool = False) -> np.ndarray:
@@ -552,8 +538,8 @@ def _whiten(root: LinearOperator, X: np.ndarray, transpose: bool = False) -> np.
         return np.concatenate(
             [_whiten(form, X[rows], transpose) for form, rows in root._parts()]
         )
-    if isinstance(root, _KroneckerRoot):
-        # L = D P (L_1 kron ... kron L_K) P^T on the whole grid, inverted factor by factor
+    if isinstance(root, _KroneckerDraw):
+        # L = D P (L_1 kron ... kron L_K) on the whole grid, inverted factor by factor
         of, s = root._of, root._of.std
         inverses = tuple(
             np.asarray(solve_triangular(L, np.eye(len(L)), lower=True))
@@ -561,10 +547,10 @@ def _whiten(root: LinearOperator, X: np.ndarray, transpose: bool = False) -> np.
         )
         Y = X.reshape(len(X), -1)
         if transpose:
-            Y = of._gather(of._through(of._scatter(Y), tuple(M.T for M in inverses)))
+            Y = of._gather(of._through(Y, tuple(M.T for M in inverses)))
             Y = Y / s[:, None]
         else:
-            Y = of._gather(of._through(of._scatter(Y / s[:, None]), inverses))
+            Y = of._through(of._scatter(Y / s[:, None]), inverses)
         return Y.reshape(X.shape)
     if isinstance(root, SparseOperator):
         return np.asarray(
@@ -578,13 +564,7 @@ def _whiten(root: LinearOperator, X: np.ndarray, transpose: bool = False) -> np.
 
 def _obs_root(S_z: LinearOperator) -> LinearOperator:
     """
-    Return a square root of the observation covariance, in a form that keeps its structure.
-
-    A diagonal one gives its square roots, a block diagonal one the root of
-    each block, a Kronecker one on its whole grid the Cholesky factors of its
-    factors, and a sparse one the Cholesky factor of each group of rows that
-    are correlated (its draws' root). Any other is the Cholesky factor of its
-    dense matrix. Nothing ``m x m`` is formed but for a dense covariance.
+    Return a square root of the observation covariance, in a form that keeps its structure (:meth:`~fips.linalg.LinearOperator.sqrt`).
 
     Raises
     ------
@@ -601,18 +581,8 @@ def _obs_root(S_z: LinearOperator) -> LinearOperator:
     if isinstance(S_z, BlockDiagonalOperator):
         return BlockDiagonalOperator([_obs_root(form) for form in S_z.blocks])
     try:
-        if isinstance(S_z, KroneckerOperator) and S_z.shape[0] == S_z._size:
-            return S_z.sqrt()
-        if isinstance(S_z, SparseOperator):
-            root = S_z._root  # SparseOperator._make_root's
-            if isinstance(root, SparseOperator):
-                # a group with no Cholesky factor makes the root singular
-                splu(sp.csc_matrix(root.matrix))
-                return root
-        # np.asarray: SciPy is not annotated, and gives no array type
-        return DenseOperator._adopt(np.asarray(cholesky(S_z.dense(), lower=True)))
-    # RuntimeError: SuperLU's singular factor
-    except (LinAlgError, RuntimeError) as err:
+        return S_z.sqrt()
+    except LinAlgError as err:
         raise LinAlgError(
             "The observation covariance is not positive-definite, so it cannot "
             "whiten the observations."

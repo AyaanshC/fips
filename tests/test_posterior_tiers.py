@@ -1,15 +1,10 @@
-"""The table of the ``Posterior`` docstring: which member each kind of answer gives, held to the code, and the same table on the reference page."""
-
-import inspect
-from pathlib import Path
+"""The table of members on the reference page (``docs/reference/posterior.rst``): which member each kind of answer gives, held to the code."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
 import fips
-
-ROOT = Path(__file__).resolve().parents[1]
 
 MEMBERS = (
     "mean",
@@ -117,25 +112,23 @@ def test_the_table_is_what_each_posterior_gives(case, posts):
                 ask(posts[case], member, linear)
 
 
-def table(text: str) -> list[str]:
-    """Return the lines of the first ``list-table`` in `text`, dedented."""
-    lines = inspect.cleandoc(text).splitlines() if "\n" in text else [text]
-    start = next(i for i, line in enumerate(lines) if line.strip() == ".. list-table::")
-    indent = len(lines[start]) - len(lines[start].lstrip())
-    block = []
-    for line in lines[start:]:
-        if line.strip() and len(line) - len(line.lstrip()) <= indent and block:
-            break
-        block.append(line[indent:] if line.strip() else "")
-    while block and not block[-1]:
-        block.pop()
-    return block
-
-
-def test_the_reference_page_has_the_same_table():
-    """The table is written twice (the docstring and ``docs/reference/posterior.rst``); one must not drift from the other."""
-    page = (ROOT / "docs" / "reference" / "posterior.rst").read_text()
-    assert table(page) == table(fips.Posterior.__doc__ or "")
+@pytest.mark.parametrize("case", EXPECTED)
+def test_a_refusal_names_a_method_that_has_the_member(case, posts):
+    """What a refusal says to do uses public names: it names a method, never the solution's class or its members."""
+    linear = posts["analytic"].problem
+    asked = [m for m in MEMBERS if m not in ("mean", "log_evidence")]
+    asked += ["chains", "diagnostics", "sample_stats"]
+    for member in asked:
+        try:
+            ask(posts[case], member, linear)
+        except fips.UnavailableError as error:
+            message = str(error)
+        else:
+            continue
+        assert type(posts[case]._solution).__name__ not in message, message
+        assert "estimate_is_linear" not in message, message
+        if not message.startswith("No finite bound"):
+            assert any(f'"{m}"' in message for m in fips.available_methods()), message
 
 
 TOTAL_ROWS = fips.Space({"all": pd.Index(["all"], name="region")})
@@ -176,7 +169,8 @@ def test_an_interval_that_is_not_sampled_is_the_estimate_plus_or_minus_z_sd(
 def test_a_sampled_answer_reads_its_mean_and_interval_from_its_draws(case, posts):
     """A sampled posterior's mean is the kept draws' mean (not the mode), and its interval their quantiles, of the state or of a total."""
     post = posts[case]
-    kept = post._solution.kept()
+    # in the draws' own row order, so the sums match the mean's to the last bit
+    kept = np.ascontiguousarray(post.chains())
     np.testing.assert_array_equal(post.mean.values, kept.mean(axis=1))
     assert post.mean.space == post.estimate.space
     assert post.mean is post.mean  # kept
@@ -192,6 +186,83 @@ def test_a_sampled_answer_reads_its_mean_and_interval_from_its_draws(case, posts
         # the draws' standard deviation, as before
         np.testing.assert_allclose(
             table["posterior_std"], draws.std(axis=1, ddof=1), rtol=1e-10
+        )
+
+
+SIX = ["estimate", "prior_std", "posterior_std", "reduction", "lower", "upper"]
+
+
+@pytest.mark.parametrize(
+    "case", ["bounded", "bounded, rectified", "gauss_newton, a model"]
+)
+def test_a_sampled_answer_has_its_mean_beside_its_mode(case, posts):
+    """``uncertainty`` of a sampled posterior has a ``mean`` column after ``estimate``: the kept draws' mean, aggregated through ``W``, and ``estimate`` stays the mode."""
+    post = posts[case]
+    kept = post.chains().to_numpy()
+    total = fips.Operator(np.ones((1, 4)), TOTAL_ROWS, post.problem.prior.space)
+    for W, draws, mode in (
+        (None, kept, post.estimate.values),
+        (total, kept.sum(axis=0, keepdims=True), [post.estimate.values.sum()]),
+    ):
+        table = post.uncertainty(W)
+        assert table.columns.tolist() == [SIX[0], "mean", *SIX[1:]]
+        np.testing.assert_allclose(table["mean"], draws.mean(axis=1), rtol=1e-12)
+        np.testing.assert_allclose(table["estimate"], mode, rtol=1e-12)
+    assert not np.allclose(post.uncertainty()["mean"], post.uncertainty()["estimate"])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "analytic",
+        "bounded, no finite bound",
+        "gauss_newton, an operator",
+        "ensemble",
+        "variational, linear, full rank",
+        "variational, linear, rank 1",
+        "variational, model, full rank",
+        "variational, model, rank 1",
+    ],
+)
+def test_an_answer_that_keeps_no_draws_has_no_mean_column(case, posts):
+    """Where ``estimate`` is the mean (or the method keeps no draws) ``uncertainty`` has the six columns it always had."""
+    post = posts[case]
+    total = fips.Operator(np.ones((1, 4)), TOTAL_ROWS, post.problem.prior.space)
+    for W in (None, total):
+        assert post.uncertainty(W).columns.tolist() == SIX
+
+
+def test_the_columns_a_sampled_answer_had_are_unchanged():
+    """Golden values taken on ``main`` before the ``mean`` column: the six columns of a seeded bounded solve, of the elements and of their total."""
+    rng = np.random.default_rng(0)
+    cells = fips.Space({"flux": pd.RangeIndex(4, name="cell")})
+    observed = fips.Space({"ch4": pd.RangeIndex(10, name="obs_id")})
+    problem = fips.Problem(
+        prior=fips.Vector(np.zeros(4), cells),
+        prior_cov=fips.Independent().with_std(1.0),
+        obs=fips.Vector(rng.standard_normal(10), observed),
+        obs_cov=fips.Independent().with_std(1.0),
+        forward=fips.Operator(rng.uniform(0.0, 1.0, (10, 4)), observed, cells),
+    )
+    total = fips.aggregate.sum(
+        cells, by=pd.Series("all", index=pd.RangeIndex(4, name="cell"), name="region")
+    )
+    with pytest.warns(fips.FipsWarning):
+        post = fips.solve(problem, "bounded", lower=0.0, seed=1)
+        elements = post.uncertainty()
+        totals = post.uncertainty(total)
+    expected = {
+        "elements": [
+            [0.138421, 0.601069, 0.216218, 0.640278, 0.007953, 0.790036],
+            [0.0, 0.589121, 0.243188, 0.587202, 0.006384, 0.909536],
+            [0.014025, 0.597854, 0.244518, 0.591008, 0.006799, 0.901779],
+            [0.0, 0.597021, 0.196231, 0.671317, 0.006518, 0.735487],
+        ],
+        "total": [[0.152447, 1.192837, 0.383202, 0.678747, 0.387028, 1.851401]],
+    }
+    for table, name in ((elements, "elements"), (totals, "total")):
+        np.testing.assert_allclose(
+            table[SIX].to_numpy(), expected[name], rtol=1e-5, atol=1e-6
         )
 
 

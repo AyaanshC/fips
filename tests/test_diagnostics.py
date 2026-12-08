@@ -26,6 +26,7 @@ table of the right shape, so:
 """
 
 import logging
+import re
 from statistics import NormalDist
 
 import numpy as np
@@ -35,8 +36,18 @@ import pytest
 import fips
 from fips import _draws
 from fips.methods import gauss_newton
+from tests.helpers import LinearModel, total, two_cells
 
-COLUMNS = ["mean", "sd", "mcse_mean", "mcse_sd", "ess_bulk", "ess_tail", "r_hat"]
+COLUMNS = [
+    "mean",
+    "sd",
+    "mcse_mean",
+    "mcse_sd",
+    "ess_bulk",
+    "ess_tail",
+    "r_hat",
+    "split_r_hat",
+]
 
 
 def chains_of_each_kind() -> dict[str, np.ndarray]:
@@ -89,6 +100,31 @@ def test_the_checks_are_arviz_s(kind):
         np.testing.assert_allclose(ours[name], values, rtol=1e-9, err_msg=name)
     np.testing.assert_allclose(ours["mean"], draws.mean(axis=1))
     np.testing.assert_allclose(ours["sd"], draws.std(axis=1, ddof=1))
+
+
+def test_the_warning_quotes_a_number_the_table_shows(caplog):
+    """The R-hat a warning names is the table's ``split_r_hat`` of that row, which differs from the rank-normalized ``r_hat`` for heavy tails (issue #304: Cauchy chains, one shifted by 3, are 1.00 and 1.11)."""
+    rng = np.random.default_rng(304)
+    heavy = rng.standard_cauchy((50, 4, 500))
+    heavy[:, 0] += 3.0
+    draws, lengths = side_by_side(heavy)
+    table = _draws._diagnostics(draws, lengths)
+    np.testing.assert_array_equal(
+        table["split_r_hat"], _draws._split_rhat(draws, lengths)
+    )
+    assert np.median(table["r_hat"]) > np.median(table["split_r_hat"]) + 0.05
+
+    shifted = rng.standard_normal((50, 4, 500))
+    shifted[:, 0] += 1.5
+    draws, lengths = side_by_side(shifted)
+    table = pd.DataFrame(_draws._diagnostics(draws, lengths))
+    logger = logging.getLogger("fips.test.table")
+    with caplog.at_level("WARNING", logger="fips.test.table"):
+        _draws._warn_if_aggregates_unmixed(draws, lengths, logger, "why")
+    row, quoted = re.search(r"the worst \(row (\d+)\) ([\d.]+)", caplog.text).groups()
+    assert int(row) == table["split_r_hat"].idxmax()
+    assert float(quoted) == pytest.approx(table["split_r_hat"].max(), abs=0.005)
+    assert np.isnan(_draws._diagnostics(draws[:, :500], (500,))["split_r_hat"]).all()
 
 
 def test_the_checks_tell_the_kinds_apart():
@@ -147,46 +183,8 @@ def test_unequal_chains_are_cut_to_the_shortest():
 # ---------------------------------------------------------------------------
 
 
-def two_cells(noise: float) -> fips.Problem:
-    """Two cells with lognormal priors (mean 1, log standard deviation 1) whose total is observed as 2 with error `noise`: a curved posterior where the error is small."""
-    state = fips.Space({"flux": pd.Index(["a", "b"], name="cell")})
-    obs = fips.Space({"conc": pd.RangeIndex(1, name="obs_id")})
-    model = fips.LogNormalForward(fips.Operator(np.ones((1, 2)), obs, state), 1.0)
-    mu, sigma = model.prior_for(1.0, np.sqrt(np.e - 1.0))
-    return fips.Problem(
-        prior=mu,
-        prior_cov=fips.Covariance(np.diag(sigma.values**2), state),
-        obs=fips.Vector([2.0], obs),
-        obs_cov=fips.Covariance(np.array([[noise**2]]), obs),
-        forward=model,
-    )
-
-
-def total(problem: fips.Problem) -> fips.Operator:
-    """The sum of the state's elements, one row."""
-    return fips.Operator(
-        np.ones((1, 2)),
-        fips.Space({"total": pd.Index(["all"], name="region")}),
-        problem.prior.space,
-    )
-
-
-class Linear(fips.ForwardModel):
-    """A linear map written as a model, ``F(x) = H x``: its posterior is the Gaussian at the mode, and the sampler's draws are independent."""
-
-    def __init__(self, H: fips.Operator):
-        super().__init__(H.rows, H.cols)
-        self.H = H
-
-    def __call__(self, x):
-        return self.H @ x
-
-    def jacobian(self, x):
-        return self.H
-
-
 def linear_problem(n: int = 30) -> fips.Problem:
-    """`n` elements, half as many observations of pairs of them, through :class:`Linear`."""
+    """`n` elements, half as many observations of pairs of them, through :class:`LinearModel`."""
     state = fips.Space({"x": pd.RangeIndex(n, name="i")})
     obs = fips.Space({"z": pd.RangeIndex(n // 2, name="j")})
     H = np.random.default_rng(3).normal(size=(n // 2, n))
@@ -195,7 +193,7 @@ def linear_problem(n: int = 30) -> fips.Problem:
         prior_cov=fips.Independent().with_std(1.0),
         obs=fips.Vector(np.ones(n // 2), obs),
         obs_cov=fips.Independent().with_std(0.5),
-        forward=Linear(fips.Operator(H, obs, state)),
+        forward=LinearModel(fips.Operator(H, obs, state)),
     )
 
 
@@ -223,7 +221,7 @@ def test_the_table_of_an_aggregation_is_of_its_rows():
     W = total(problem)
     table = post.diagnostics(W)
     pd.testing.assert_index_equal(table.index, W.rows.index)
-    summed = np.asarray(post._solution.kept()).sum(axis=0, keepdims=True)
+    summed = post.chains().to_numpy().sum(axis=0, keepdims=True)
     expected = _draws._diagnostics(summed, post._solution.lengths())
     np.testing.assert_allclose(table["r_hat"].to_numpy(), expected["r_hat"])
     np.testing.assert_allclose(table["mean"].to_numpy(), summed.mean(axis=1))

@@ -72,13 +72,13 @@ from numpy.linalg import LinAlgError
 from scipy.linalg import cho_factor, cho_solve
 from scipy.stats import norm, truncnorm
 
-from fips._draws import _warn_if_imprecise
-from fips._errors import warn
+from fips._draws import _BLOCK, _covariance, _variances, _warn_if_imprecise
+from fips._errors import ConvergenceError, _count, _positive, warn
 from fips.linalg import DenseOperator, LinearOperator
 from fips.linalg.forms import _read_only
-from fips.methods.analytic import AnalyticOptions, Information, Whitened, _factor
+from fips.methods._shared import Information, Whitened, _factor
 from fips.operator import Operator
-from fips.posterior import Posterior
+from fips.posterior import Posterior, _Pickled
 from fips.problem import Problem
 from fips.space import Space, _listed
 from fips.vector import Vector
@@ -93,9 +93,6 @@ _DECISION_RTOL = 1e-10
 
 _TRIES = 3
 """The steps of block exchanges the active set takes in a row without a new least count of broken conditions before it exchanges one element a step instead (``_one_exchange``)."""
-
-_BLOCK = 512
-"""The number of velocities the sampler draws in one block."""
 
 _COLUMNS = 64
 """The number of neighboring columns of the posterior covariance computed in one product."""
@@ -300,7 +297,7 @@ class BoundedOptions:
     """What the draws are draws of: ``"truncated"`` (the posterior truncated to the bounds) or ``"rectified"`` (the bounded problem solved again for draws of the prior and the data)."""
 
     def __post_init__(self):
-        object.__setattr__(self, "gamma", AnalyticOptions(self.gamma).gamma)
+        object.__setattr__(self, "gamma", _positive(self.gamma, "gamma"))
         lower = _checked_bound(self.lower, "lower")
         upper = _checked_bound(self.upper, "upper")
         if isinstance(lower, float) and isinstance(upper, float) and not lower < upper:
@@ -311,20 +308,7 @@ class BoundedOptions:
         object.__setattr__(self, "lower", lower)
         object.__setattr__(self, "upper", upper)
         for name, least in (("draws", 2), ("burn_in", 0), ("seed", 0)):
-            value = getattr(self, name)
-            if (
-                not isinstance(value, numbers.Integral)
-                or isinstance(value, bool)
-                or value < least
-            ):
-                kind = {2: "an", 0: "a nonnegative"}[least]
-                at_least = (
-                    " of at least 2 (a variance needs two draws)" if least else ""
-                )
-                raise ValueError(
-                    f"{name} must be {kind} integer{at_least}, got {value!r}."
-                )
-            object.__setattr__(self, name, int(value))
+            object.__setattr__(self, name, _count(getattr(self, name), name, least))
         if self.distribution not in _DISTRIBUTIONS:
             raise ValueError(
                 'distribution must be "truncated" (the posterior truncated to '
@@ -343,9 +327,11 @@ def _resolve(
 
     Raises
     ------
+    KeyError
+        If a dict names a block the state does not have.
     ValueError
         If a Vector does not have exactly the labels it bounds (the state's,
-        or its block's), or a dict names a block the state does not have.
+        or its block's).
     """
     none = -math.inf if side == "lower" else math.inf
     values = np.full(len(space), none)
@@ -361,7 +347,7 @@ def _resolve(
         return bound.values[positions].copy()
     for block, value in bound.items():
         if block not in space:
-            raise ValueError(
+            raise KeyError(
                 f"{side} names a block the state does not have, {block!r}; the "
                 f"state's blocks are {_listed(space.names)}."
             )
@@ -564,7 +550,9 @@ def _mode(
     numpy.linalg.LinAlgError
         If :math:`\hat{S}_{aa}` is not positive definite (an element on a
         bound whose posterior variance is zero, or two whose errors the
-        posterior ties together), or the set does not end.
+        posterior ties together).
+    fips.ConvergenceError
+        If the set does not end.
     """
     n = len(x_hat)
     side = np.zeros(n, dtype=np.int8)
@@ -633,8 +621,9 @@ def _one_exchange(
     Raises
     ------
     numpy.linalg.LinAlgError
-        If :math:`\hat{S}_{aa}` is not positive definite, or the active set
-        does not end.
+        If :math:`\hat{S}_{aa}` is not positive definite.
+    fips.ConvergenceError
+        If the active set does not end.
     """
     n = len(x_hat)
     side = np.zeros(n, dtype=np.int8)
@@ -680,7 +669,7 @@ def _one_exchange(
             multipliers[active] = lam
             return x, side, multipliers
         side[active[worst]] = 0
-    raise LinAlgError(
+    raise ConvergenceError(
         "The bounded mode was not found: the active set did not end after "
         f"{10 * n + 100} steps."
     )
@@ -726,20 +715,32 @@ def _kkt(
     gradient :math:`P (x - \hat{x})` is :math:`\lambda`, zero at the free
     elements; at the elements on a bound it is how far :math:`\hat{x}_a +
     \hat{S}_{aa} \lambda_a` is from :math:`b_a`, the error of the solve that
-    made :math:`\lambda_a`. ``sign``: how far a multiplier is
+    made :math:`\lambda_a`. That error moves nothing but the free elements
+    (the elements on a bound are at it exactly), so ``stationary`` is how far
+    they would move at one more step of refinement of the solve,
+    :math:`\hat{S}_{fa} \hat{S}_{aa}^{-1} (b_a - \hat{x}_a - \hat{S}_{aa}
+    \lambda_a)`, or how far they are from :math:`\hat{x}_f + \hat{S}_{fa}
+    \lambda_a`. ``sign``: how far a multiplier is
     of the wrong sign, as :math:`\lambda_i \hat{S}_{ii}`. ``complementary``:
     :math:`|\lambda_i \hat{S}_{ii}|` times how far element :math:`i` is from
     its bound.
     """
     active = np.flatnonzero(side)
+    free = side == 0
     implied = x_hat.copy()
+    refined = 0.0
     if len(active):
-        implied += columns(active) @ multipliers[active]
+        S_a = columns(active)
+        implied += S_a @ multipliers[active]
+        if free.any():
+            solved = _conditioned_solve(S_a[active], (implied - mode)[active])
+            refined = float(np.abs(S_a[free] @ solved).max())
+    stationary = max(refined, float(np.abs(implied - mode)[free].max(initial=0.0)))
     bound = np.where(side > 0, lower, np.where(side < 0, upper, mode))
     pull = side * multipliers * variances
     return {
         "feasible": float(np.maximum(lower - mode, mode - upper).max(initial=0.0)),
-        "stationary": float(np.abs(implied - mode).max(initial=0.0)),
+        "stationary": stationary,
         "sign": float(np.maximum(-pull, 0.0).max(initial=0.0)),
         "complementary": float(
             np.abs(multipliers * variances * (mode - bound)).max(initial=0.0)
@@ -932,14 +933,14 @@ class _Sampler:
             a[i] = self.bound[k] - mean[i]
             v = _reflect(v, self.columns.column(i), i)
             left -= t
-        raise RuntimeError(
+        raise ConvergenceError(
             "A draw of the truncated posterior reflected off the bounds more than "
             f"{most} times."
         )
 
 
 @dataclass(frozen=True, eq=False)
-class Bounded:
+class Bounded(_Pickled):
     r"""
     The bounded method's solution: the mode of the posterior in the box, and its draws.
 
@@ -1025,6 +1026,8 @@ class Bounded:
             meet the optimality conditions to ``sqrt(eps)`` of the scale of the
             state (the largest of its values, bounds and posterior standard
             deviations).
+        fips.ConvergenceError
+            If the active set does not end (``_mode``).
         """
         if columns is None:
             columns = _Columns(analytic)
@@ -1098,22 +1101,6 @@ class Bounded:
             kept = self.__dict__["_conditioned_"] = (active, S_a, Y)
         return kept
 
-    def __getstate__(self) -> dict:
-        """Return the fields for a pickle or a copy, without the caches (the draws are made again, the same, from the seed)."""
-        return {
-            name: value
-            for name, value in self.__dict__.items()
-            if name
-            not in ("_columns_", "_sampler_", "_draws", "_conditioned_", "_prior_draws")
-        }
-
-    def __setstate__(self, state: dict) -> None:
-        """Restore from a pickle or a copy, the arrays read-only again."""
-        self.__dict__.update(state)
-        for value in state.values():
-            if isinstance(value, np.ndarray):
-                _read_only(value)
-
     # -- the Solution ------------------------------------------------------------
 
     def estimate(self) -> np.ndarray:
@@ -1123,18 +1110,6 @@ class Bounded:
     def at_bound(self) -> np.ndarray:
         """Return which elements are held at a bound at the mode (boolean, ``n``)."""
         return self.side != 0
-
-    @property
-    def evidence_is_laplace(self) -> bool:
-        """
-        Whether the log evidence is the Gaussian one: only with no finite bound, when the posterior is the analytic one.
-
-        With a bound, the exact evidence is the Gaussian one times the ratio
-        of the probabilities of the box under the posterior and under the
-        prior, orthant probabilities of a correlated Gaussian, and a Gaussian
-        at a mode on the bound would not give it.
-        """
-        return not (np.isfinite(self.lower).any() or np.isfinite(self.upper).any())
 
     no_evidence: ClassVar[str] = (
         "with bounds on the state, the exact evidence is the Gaussian one "
@@ -1211,10 +1186,7 @@ class Bounded:
     def cov(self, W: LinearOperator | None = None) -> np.ndarray:
         """Return the covariance of the kept draws, ``n x n``, or of their aggregates ``W x``, ``k x k``."""
         kept = self.kept()
-        Y = kept if W is None else np.asarray(W @ kept, dtype=float)
-        centered = Y - Y.mean(axis=1, keepdims=True)
-        S = centered @ centered.T / (Y.shape[1] - 1)
-        return 0.5 * (S + S.T)
+        return _covariance(kept if W is None else np.asarray(W @ kept, dtype=float))
 
     def used_prior_variances(self, W: LinearOperator | None = None) -> np.ndarray:
         """Return the variances of the prior with the bounds (``n``), or of its aggregates ``W x`` (``k``): those of :meth:`prior_draws`."""
@@ -1388,12 +1360,6 @@ class Bounded:
         return other
 
 
-def _variances(draws: np.ndarray) -> np.ndarray:
-    """Return the variance of each row of `draws` (``n x N``), with ``N - 1`` in the denominator."""
-    centered = draws - draws.mean(axis=1, keepdims=True)
-    return np.einsum("ij,ij->i", centered, centered) / (draws.shape[1] - 1)
-
-
 def _rectify(
     analytic: "Whitened | Information | _Prior",
     lower: np.ndarray,
@@ -1423,6 +1389,8 @@ def _rectify(
     numpy.linalg.LinAlgError
         If a draw's active set fails or ends off the optimality
         conditions (``_checked_mode``), naming the draw.
+    fips.ConvergenceError
+        If a draw's active set does not end, naming the draw.
     """
     variances = analytic.variances()
     fixed = ~(variances > 0)
@@ -1432,8 +1400,8 @@ def _rectify(
         x[fixed] = x_hat[fixed]
         try:
             draws[:, j] = _checked_mode(x, lower, upper, columns, variances)[0]
-        except LinAlgError as err:
-            raise LinAlgError(
+        except (LinAlgError, ConvergenceError) as err:
+            raise type(err)(
                 f"Rectified draw {j} of {draws.shape[1]} could not be moved "
                 f"onto the bounds: {err}"
             ) from err

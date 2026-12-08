@@ -73,8 +73,8 @@ Warnings and errors
 ~~~~~~~~~~~~~~~~~~~
 A solve that finds something that changes how far its answer can be trusted
 (a covariance close to singular, draws that mix slowly, iterations that
-converge slowly) says so with a :class:`FipsWarning`, which Python shows
-without any setup, and logs the same line under the ``fips`` logger. An
+converge slowly) says so with a :class:`FipsWarning` and logs the same line
+under the ``fips`` logger (:ref:`warnings`). An
 iterative method that stops at its limit before it converges raises
 :class:`ConvergenceError`, a :class:`RuntimeError`.
 
@@ -232,6 +232,10 @@ raise.
      - yes
      - the kept draws' mean
      - yes (linear problem); raises (forward model)
+   * - ``mean`` column of ``uncertainty``
+     - none: ``estimate`` is the mean
+     - beside ``estimate``: the kept draws' mean
+     - none: ``estimate`` is the mean (linear problem) or the mode, with no draws (forward model)
    * - ``lower``, ``upper`` (``uncertainty``, ``trials``)
      - the estimate plus or minus ``z`` standard deviations
      - the kept draws' quantiles
@@ -280,7 +284,7 @@ posterior has ``estimate``, ``variances``, ``cov``, ``uncertainty``,
 ``summary``; what needs the forward model as an operator (the averaging kernel,
 ``innovation_cov``, ``dofs_per_element``, ``leverage``) raises for the
 ensemble with a model, and ``"gauss_newton"`` reads the Jacobian of its last
-step for them. This table is the one in the :class:`Posterior` docstring.
+step for them.
 
 .. autosummary::
    :toctree: api/
@@ -291,7 +295,9 @@ Serialization
 ~~~~~~~~~~~~~
 A posterior pickles with the standard library (``pickle.dump(post, file)``):
 it keeps the problem, the options and the method's solution (for the analytic
-method, the factorization), and rebuilds every output when it is read.
+method, the factorization), and rebuilds every output when it is read. A
+pickle is for the same version of fips; :ref:`saving` says how to keep a
+result past an upgrade.
 
 Writing a method
 ~~~~~~~~~~~~~~~~
@@ -299,6 +305,12 @@ What a :class:`Posterior` asks of a method: its solution answers the
 questions of :class:`~fips.posterior.Solution`, and its options have the
 regularization factor (:class:`~fips.posterior.Options`). How a method is
 added is in the docstring of :mod:`fips.methods`.
+
+.. automodule:: fips.methods
+   :no-members:
+
+.. automodule:: fips.posterior
+   :no-members:
 
 .. currentmodule:: fips.posterior
 

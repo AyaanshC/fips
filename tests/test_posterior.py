@@ -21,11 +21,7 @@ import pytest
 
 import fips
 from fips import Covariance, Operator, Posterior, Problem, Space, Vector
-
-
-def _spd(rng, n):
-    a = rng.normal(size=(n, n))
-    return a @ a.T + n * np.eye(n)
+from tests.helpers import spd
 
 
 def _problem(seed=0) -> Problem:
@@ -66,13 +62,13 @@ def _problem(seed=0) -> Problem:
     S_0 = Covariance.from_blocks(
         {
             ("flux", "flux"): pd.DataFrame(
-                _spd(rng, 6), index=flux_idx, columns=flux_idx
+                spd(rng, 6), index=flux_idx, columns=flux_idx
             ),
             ("bias", "bias"): Covariance.diagonal(0.01, Space({"bias": bias_idx})),
         }
     )
     S_z = Covariance.from_frame(
-        pd.DataFrame(_spd(rng, 8), index=obs_idx, columns=obs_idx),
+        pd.DataFrame(spd(rng, 8), index=obs_idx, columns=obs_idx),
         row_block="concentration",
         col_block="concentration",
     )
@@ -329,6 +325,9 @@ class TestSummary:
         "information_content",
         "chi2",
         "reduced_chi2",
+        "data_misfit",
+        "state_misfit",
+        "log_evidence",
         "r2",
         "rmse",
         "uncertainty_reduction",
@@ -438,16 +437,51 @@ class TestDesroziers:
     def test_by_a_level(self, post):
         per_obs = post.desroziers()
         by_site = post.desroziers(by="site")
-        assert by_site.index.tolist() == ["S1", "S2"]
-        means = per_obs.groupby("site")[["diagnosed", "specified"]].mean()
+        assert by_site.index.tolist() == [
+            ("concentration", "S1"),
+            ("concentration", "S2"),
+        ]
+        means = per_obs.groupby(["block", "site"])[["diagnosed", "specified"]].mean()
         np.testing.assert_allclose(by_site["diagnosed"], means["diagnosed"])
         np.testing.assert_allclose(
             by_site["ratio"], means["diagnosed"] / means["specified"]
         )
 
+    def test_a_group_never_spans_two_blocks(self):
+        """Blocks in different units (ppm and ppb) are not pooled by a site."""
+        rng = np.random.default_rng(0)
+        labels = pd.MultiIndex.from_product([["A"], range(50)], names=["site", "hour"])
+        state = Space({"flux": pd.RangeIndex(5, name="cell")})
+        obs = Vector.from_blocks(
+            {
+                "co2": pd.Series(rng.normal(0, 1.0, 50), index=labels),
+                "ch4": pd.Series(rng.normal(0, 45.0, 50), index=labels),
+            }
+        )
+        problem = Problem(
+            prior=Vector(np.zeros(5), state),
+            prior_cov=fips.Independent().with_std(1.0),
+            obs=obs,
+            obs_cov=Covariance.block_diag(
+                co2=fips.Independent().with_std(1.0),
+                ch4=fips.Independent().with_std(30.0),
+            ),
+            forward=Operator(rng.uniform(0, 0.1, (100, 5)), obs.space, state),
+        )
+        post = fips.solve(problem)
+        by_site = post.desroziers(by="site")
+        assert by_site.index.names == ["block", "site"]
+        assert by_site.index.tolist() == [("ch4", "A"), ("co2", "A")]
+        pd.testing.assert_frame_equal(by_site, post.desroziers(by=["block", "site"]))
+        pd.testing.assert_frame_equal(
+            by_site.droplevel("site"), post.desroziers(by="block")
+        )
+        assert by_site.loc["ch4", "specified"].iloc[0] == 900.0
+        assert by_site.loc["co2", "specified"].iloc[0] == 1.0
+
     def test_by_a_grouper(self, post):
         monthly = post.desroziers(by=pd.Grouper(level="time", freq="MS"))
-        assert len(monthly) == 3
+        assert monthly.index.names == ["block", "time"] and len(monthly) == 3
         assert monthly["diagnosed"].notna().all()
 
 
@@ -530,6 +564,13 @@ class TestLeverage:
             post.leverage(Vector(x, space)).dense(),
         )
 
+    def test_a_state_that_models_nothing_raises_value_error(self):
+        H, S_0, S_z, z, x_0, _ = self._arrays(seed=11)
+        post = self._post(H, S_0, S_z, z, x_0)
+        zero = Vector(np.zeros(len(x_0)), post.problem.prior.space)
+        with pytest.raises(ValueError, match="all zero"):
+            post.leverage(zero)
+
     def test_of_the_estimate(self, post):
         L = post.leverage(post.estimate)
         assert np.trace(L.dense()) == pytest.approx(1.0, abs=1e-10)
@@ -597,6 +638,7 @@ class _DenseSolution:
         S_0 = problem.prior_cov.dense()
         H = problem.forward.dense()
         self.S_z = problem.obs_cov.dense() / gamma
+        self.gamma = gamma
         G = H @ S_0 @ H.T + self.S_z
         d = problem.obs.values - problem.predict(problem.prior).values
         self.K = S_0 @ H.T @ np.linalg.inv(G)
@@ -659,6 +701,15 @@ class _DenseSolution:
     def chi2(self):
         return self.chi
 
+    def misfits(self):
+        # r^T S_z^{-1} r on S_z as given (not divided by gamma), dx^T S_0^{-1} dx
+        dx = self.x - self.x0
+        r = self.d - self.H @ dx
+        S_z = self.S_z * self.gamma
+        return float(r @ np.linalg.solve(S_z, r)), float(
+            dx @ np.linalg.solve(self.S0, dx)
+        )
+
 
 class TestAnotherMethod:
     """A posterior on a solution that is not the analytic one: the general members work, the analytic ones say they cannot."""
@@ -709,14 +760,21 @@ class TestAnotherMethod:
         pd.testing.assert_frame_equal(
             other.desroziers(by="site"), post.desroziers(by="site"), rtol=1e-10
         )
-        pd.testing.assert_frame_equal(other.summary(), post.summary(), rtol=1e-10)
+        # without evidence_is_laplace the stand-in has no log evidence
+        summary = other.summary()
+        assert summary["log_evidence"].isna().all()
+        pd.testing.assert_frame_equal(
+            summary.drop(columns="log_evidence"),
+            post.summary().drop(columns="log_evidence"),
+            rtol=1e-10,
+        )
         pd.testing.assert_frame_equal(other.chi2_tests(), post.chi2_tests(), rtol=1e-8)
         assert other.options == _Options() and other.problem is problem
 
     def test_analytic_only_members_say_so(self, problem, other):
         with pytest.raises(TypeError, match="cannot give another gamma's posterior"):
             other.with_gamma(2.0)
-        with pytest.raises(TypeError, match="_DenseSolution has no with_data"):
+        with pytest.raises(TypeError, match="other observations"):
             other.with_data(problem.obs)
         with pytest.raises(TypeError, match="cannot give draws from the posterior"):
             other.sample(3)

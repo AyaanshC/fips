@@ -45,7 +45,7 @@ class TestConstruction:
         assert pd.api.types.is_datetime64_any_dtype(gridded.index.levels[1])
 
     def test_levels_are_sorted_so_the_index_sorts(self, ragged):
-        """Each level is sorted, as from_arrays makes it; pandas 2.0's sort_index needs it."""
+        """Each level is sorted, as from_arrays makes it, so the index sorts."""
         assert all(level.is_monotonic_increasing for level in ragged.index.levels)
         series = pd.Series(np.arange(5.0), index=ragged.index)
         assert series.sort_index().index.get_level_values("block").tolist() == [
@@ -84,8 +84,7 @@ class TestConstruction:
         with pytest.raises(ValueError, match="levels must name each level"):
             Space({name: ragged.select(name) for name in ragged}, levels=levels)
 
-    def test_offsets_slice_and_len(self, ragged):
-        np.testing.assert_array_equal(ragged.offsets, [0, 3, 5])
+    def test_slice_and_len(self, ragged):
         assert ragged.slice("flux") == slice(0, 3)
         assert ragged.slice("bias") == slice(3, 5)
         assert len(ragged) == 5

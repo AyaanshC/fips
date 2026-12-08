@@ -44,15 +44,15 @@ from numpy.linalg import LinAlgError
 from scipy import integrate
 from scipy.linalg import cholesky
 from scipy.optimize import lsq_linear
-from scipy.stats import chi2 as chi2_distribution
 from scipy.stats import norm, truncnorm
 
 import fips
 from fips import Covariance, Operator, Problem, Space, Vector, _draws
 from fips.linalg import KroneckerOperator
 from fips.methods import bounded
-from fips.methods.analytic import Information, Whitened
+from fips.methods._shared import Information, Whitened
 from fips.methods.bounded import Bounded, BoundedOptions
+from tests.helpers import rank_summary
 
 # ---------------------------------------------------------------------------
 # Problems, written as arrays, and the references written with them
@@ -717,6 +717,43 @@ def test_a_mode_that_fails_its_conditions_raises(monkeypatch):
         fips.solve(problem, "bounded", lower=0.0)
 
 
+@pytest.mark.parametrize("obs_std", [1e-3, 1e-5, 1e-6])
+def test_observations_far_more_precise_than_the_prior_do_not_fail_the_check(obs_std):
+    """Elements held on a bound are at it exactly, so a solve of their covariance that loses digits (its condition is about (prior sd / obs sd)^2) is no error where nothing is free."""
+    state = Space({"flux": pd.Index(["a", "b"], name="cell")})
+    obs = Space({"co2": pd.RangeIndex(1, name="obs_id")})
+    problem = Problem(
+        prior=Vector([0.5, 0.5], state),
+        prior_cov=fips.Independent().with_std(0.5),
+        obs=Vector([-0.4], obs),  # the sum of the two, observed below zero
+        obs_cov=fips.Independent().with_std(obs_std),
+        forward=Operator(np.ones((1, 2)), obs, state),
+    )
+    post = fips.solve(problem, "bounded", lower=0.0)
+    np.testing.assert_array_equal(post.estimate.values, [0.0, 0.0])
+
+
+def test_the_check_stays_on_free_elements_with_precise_observations():
+    """With an element free, the mode is the bounded least squares to the digits the covariance allows, and one that loses them all is refused."""
+    rng = np.random.default_rng(0)
+    H = rng.random((2, 8))
+    H[:, 4:] *= 0.05
+    H[0, 0] = 2.0
+    kwargs = dict(
+        x_0=np.full(8, 0.5), S_0=0.25 * np.eye(8), H=H, z=np.array([-0.3, 0.05]),
+        c=np.zeros(2),
+    )  # fmt: skip
+    arrays = Arrays(S_z=1e-8 * np.eye(2), **kwargs)  # obs sd 1e-4
+    post = fips.solve(arrays.problem(), "bounded", lower=0.0)
+    reference = arrays.bvls(0.0, np.inf)
+    assert (reference > 0).sum() == 1  # one element free, seven held
+    np.testing.assert_allclose(post.estimate.values, reference, rtol=0, atol=1e-7)
+    with pytest.raises(LinAlgError, match="optimality conditions"):  # obs sd 1e-8
+        fips.solve(
+            Arrays(S_z=1e-16 * np.eye(2), **kwargs).problem(), "bounded", lower=0.0
+        )
+
+
 class DenseColumns:
     """The columns of a dense covariance, as ``bounded._Columns`` gives them, counting the products asked for (one per step of the active set, and one for the optimality conditions)."""
 
@@ -1028,7 +1065,7 @@ def test_draws_piled_against_a_bound_warn_how_many_would_do(caplog):
         _ = post.variances
     assert "The posterior's draws mix slowly" in caplog.text
     assert "draws would bring it to 10%" in caplog.text
-    error, _ = _draws._std_errors(np.asarray(post._solution.kept()))
+    error, _ = _draws._std_errors(post.chains().to_numpy())
     assert error[1:5].max() > 0.1 and error[[0, 5]].max() < 0.07
     caplog.clear()
     with caplog.at_level("WARNING", logger="fips.methods.bounded"):
@@ -1134,15 +1171,9 @@ def _calibration(trials: int, draws: int, seed: int) -> tuple[np.ndarray, float]
         # the prior truncated to the bounds, element by element (it is diagonal)
         truth = truncnorm.rvs(-x_0 / std, np.inf, loc=x_0, scale=std, random_state=rng)
         z = H @ truth + rng.normal(0.0, sz)
-        kept = post.with_data(Vector(z, obs))._solution.kept()
+        kept = post.with_data(Vector(z, obs)).chains().to_numpy()
         ranks[k] = ((Q @ kept) < (Q @ truth)[:, None]).mean(axis=1)
-    counts = np.stack([np.histogram(r, bins=10, range=(0.0, 1.0))[0] for r in ranks.T])
-    expected = trials / 10
-    p_values = chi2_distribution.sf(
-        ((counts - expected) ** 2 / expected).sum(axis=1), 9
-    )
-    coverage = float(np.mean((ranks > 0.05) & (ranks < 0.95)))
-    return p_values, coverage
+    return rank_summary(ranks)
 
 
 def test_draws_are_calibrated_in_their_own_world():
@@ -1361,7 +1392,7 @@ def test_with_gamma_and_with_data_are_a_fresh_solve():
         np.testing.assert_allclose(reused.chi2, fresh.chi2, rtol=1e-9)
         # the draws: chains of the same posterior from factors equal to roundoff,
         # which part after some bounces: the same moments within their errors
-        a, b = reused._solution.kept(), fresh._solution.kept()
+        a, b = reused.chains().to_numpy(), fresh.chains().to_numpy()
         for i in range(len(a)):
             se = math.hypot(standard_error(a[i]), standard_error(b[i]))
             assert abs(a[i].mean() - b[i].mean()) < 5 * se, i
@@ -1383,18 +1414,19 @@ def test_what_a_bounded_posterior_cannot_give():
     """The mode is neither the mean nor linear in the data: the mean is the draws', and no recovery, no data worth."""
     problem = Arrays.random(0, 6, 8).problem()
     post = fips.solve(problem, "bounded", lower=0.0, draws=50)
-    kept = post._solution.kept()
+    # in the draws' own row order, so the sums match the mean's to the last bit
+    kept = np.ascontiguousarray(post.chains())
     np.testing.assert_array_equal(post.mean.values, kept.mean(axis=1))
     assert post.mean.space == post.estimate.space
     assert not np.allclose(post.mean.values, post.estimate.values)
-    with pytest.raises(TypeError, match="estimate_is_linear"):
+    with pytest.raises(TypeError, match="linear in the observations"):
         post.recovery()
     W = _halves(problem.prior.space)
-    with pytest.raises(TypeError, match="innovation_precision"):
+    with pytest.raises(TypeError, match="data worth"):
         post.data_worth("obs_id", W=W)
-    with pytest.raises(TypeError, match="estimate_is_linear"):
+    with pytest.raises(TypeError, match="linear in the observations"):
         post.candidate_worth(problem.forward, problem.obs_cov, "obs_id", W=W)
-    with pytest.raises(TypeError, match="no at_bound"):
+    with pytest.raises(TypeError, match="finite bound"):
         _ = fips.solve(problem).at_bound
     analytic = fips.solve(problem)
     assert not hasattr(analytic, "at_bound") and hasattr(post, "at_bound")
@@ -1481,9 +1513,7 @@ def test_bounds_are_checked_against_the_state():
     """A bound on other labels, a block the state does not have, or bounds that cross at an element are refused by the solve, naming them."""
     arrays, state = _two_blocks(0)
     problem = arrays.problem(state)
-    with pytest.raises(
-        ValueError, match="names a block the state does not have, 'flx'"
-    ):
+    with pytest.raises(KeyError, match="names a block the state does not have, 'flx'"):
         fips.solve(problem, "bounded", lower={"flx": 0.0})
     wrong = Vector(
         np.zeros(8), Space({"flux": pd.Index([f"d{k}" for k in range(8)], name="cell")})
@@ -1612,7 +1642,9 @@ def test_one_element_rectified_is_the_gaussian_set_to_its_bounds(x_hat, lower, u
     if (lower, upper) == (0.0, None) and x_hat == 1.0:
         assert x_hat + shift == pytest.approx(1.0833, abs=1e-4)
     # the kept draws give the posterior's mean, against its mode on no bound
-    np.testing.assert_array_equal(post.mean.values, post._solution.kept().mean(axis=1))
+    np.testing.assert_array_equal(
+        post.mean.values, post.chains().to_numpy().mean(axis=1)
+    )
     assert post.estimate.values[0] == pytest.approx(
         np.clip(x_hat, low, high), abs=1e-12
     )
@@ -1655,7 +1687,7 @@ def test_rectified_draws_are_reproducible_from_the_seed_and_ignore_burn_in():
             distribution="rectified",
             **options,
         )
-        return post._solution.kept()
+        return post.chains().to_numpy()
 
     first = kept(seed=3)
     np.testing.assert_array_equal(first, kept(seed=3, burn_in=500))
@@ -1680,12 +1712,12 @@ def test_rectified_twins_and_pickle_keep_the_choice_and_redraw_the_same():
         assert reused._solution.distribution == "rectified"
         assert reused.options == fresh.options
         np.testing.assert_allclose(
-            reused._solution.kept(), fresh._solution.kept(), rtol=0, atol=1e-9
+            reused.chains().to_numpy(), fresh.chains().to_numpy(), rtol=0, atol=1e-9
         )
     variances = post.variances.values
     back = pickle.loads(pickle.dumps(post))
     assert back.options.distribution == "rectified"
-    np.testing.assert_array_equal(back._solution.kept(), post._solution.kept())
+    np.testing.assert_array_equal(back.chains().to_numpy(), post.chains().to_numpy())
     np.testing.assert_array_equal(back.variances.values, variances)
 
 
@@ -1703,12 +1735,15 @@ def test_an_element_the_posterior_fixes_stays_put_in_rectified_draws():
     std = np.r_[np.zeros(3), np.ones(5)]
     problem = _wide_problem(np.r_[np.zeros(3), np.full(5, 0.5)], std)
     post = fips.solve(problem, "bounded", lower=0.0, distribution="rectified")
-    kept = post._solution.kept()
+    kept = post.chains().to_numpy()
     np.testing.assert_array_equal(kept[:3], 0.0)
     assert np.mean(kept[3:] == 0.0) > 0.1
 
 
-def test_a_draw_that_cannot_be_moved_onto_the_bounds_raises_naming_it(monkeypatch):
+@pytest.mark.parametrize("error", [LinAlgError, fips.ConvergenceError])
+def test_a_draw_that_cannot_be_moved_onto_the_bounds_raises_naming_it(
+    monkeypatch, error
+):
     """A draw whose active set fails raises the active set's error when the draws are made, naming the draw: a draw is never dropped, which would bias the rest."""
     problem = Arrays.random(0, 8, 10).problem()
     post = fips.solve(problem, "bounded", lower=0.0, draws=20, distribution="rectified")
@@ -1718,11 +1753,29 @@ def test_a_draw_that_cannot_be_moved_onto_the_bounds_raises_naming_it(monkeypatc
     def failing(*args):
         calls.append(None)
         if len(calls) == 4:
-            raise LinAlgError("The posterior covariance of the elements on a bound")
+            raise error("The posterior covariance of the elements on a bound")
         return real(*args)
 
     monkeypatch.setattr(bounded, "_mode", failing)
-    with pytest.raises(LinAlgError, match="Rectified draw 3 of 20 could not be moved"):
+    with pytest.raises(error, match="Rectified draw 3 of 20 could not be moved"):
+        _ = post.variances
+
+
+def test_an_active_set_that_does_not_end_is_a_convergence_error(monkeypatch):
+    """The set's steps are counted: with none allowed it raises ``fips.ConvergenceError``, which ``"gauss_newton"`` and ``"variational"`` raise when they do not end."""
+    monkeypatch.setattr(bounded, "range", lambda n: iter(()), raising=False)
+    columns = DenseColumns(np.eye(1))
+    with pytest.raises(fips.ConvergenceError, match="active set did not end"):
+        bounded._one_exchange(
+            np.array([-1.0]), np.zeros(1), np.full(1, np.inf), columns, np.ones(1), 1.0
+        )
+
+
+def test_a_draw_that_reflects_too_often_is_a_convergence_error(monkeypatch):
+    """A truncated draw whose path keeps hitting a bound raises ``fips.ConvergenceError``."""
+    post = fips.solve(Arrays.random(0, 8, 10).problem(), "bounded", lower=0.0)
+    monkeypatch.setattr(bounded, "_first_hit", lambda *args: (0.0, 0))
+    with pytest.raises(fips.ConvergenceError, match="reflected off the bounds"):
         _ = post.variances
 
 
@@ -1750,7 +1803,7 @@ def test_rectified_draws_too_few_for_a_spread_warn_without_calling_them_a_chain(
         and "for each independent one" not in caplog.text
     )
     assert "The rectified draws are independent" in caplog.text
-    error, tau = _draws._std_errors(np.asarray(post._solution.kept()), independent=True)
+    error, tau = _draws._std_errors(post.chains().to_numpy(), independent=True)
     assert np.all(tau == 1.0) and error[[0, 5]].max() < 0.07
     caplog.clear()
     with caplog.at_level("WARNING", logger="fips.methods.bounded"):

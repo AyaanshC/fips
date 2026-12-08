@@ -57,15 +57,11 @@ from fips.linalg import (
     SparseOperator,
 )
 from fips.transforms import _softplus_moments, _Transformed
+from tests.helpers import cycled
 
 # ---------------------------------------------------------------------------
 # The user guide's model, at the top level so that it pickles
 # ---------------------------------------------------------------------------
-
-
-def cycled(index: pd.Index) -> pd.Index:
-    """`index` with its last label moved to the front."""
-    return index[np.roll(np.arange(len(index)), 1)]
 
 
 class ScaledInventory(fips.ForwardModel):
@@ -783,7 +779,7 @@ def coverage_of_cells_and_total(model, post, trials: int, levels):
         z_cells.append(
             (trial.estimate.values - truth.values) / np.sqrt(trial.variances.values)
         )
-        kept = pd.DataFrame(trial._solution.kept(), index=index)
+        kept = pd.DataFrame(trial.chains().to_numpy(), index=index)
         totals.append(model.transform(kept).sum().to_numpy())
         true_totals.append(model.transform(truth).values.sum())
     z_cells = np.array(z_cells)

@@ -47,8 +47,9 @@ from scipy.stats import norm
 import fips
 from fips import Covariance, Operator, Posterior, Problem, Space, Vector
 from fips.linalg import DenseOperator, KroneckerOperator
-from fips.methods import analytic
+from fips.methods import _shared
 from fips.posterior import _VARIANCE_RTOL, _largest_variance, _std
+from tests.helpers import fips_warnings
 
 TRIALS = 2000
 COVERAGE_TOL = 0.03
@@ -583,9 +584,9 @@ def test_recovery_refuses_what_it_cannot_answer():
         post.recovery(truth=Vector(np.ones(len(FLUX)), Space({"flux": FLUX})))
     with pytest.raises(ValueError, match="aggregation"):
         post.recovery(W=fips.aggregate.sum(Space({"flux": FLUX}), by="time"))
-    for level in (0.0, 1.0, 1.5):
-        with pytest.raises(ValueError, match="level must be between 0 and 1"):
-            post.recovery(level=level)
+    for level in (0.0, 1.0, 1.5, "0.9"):
+        with pytest.raises(ValueError, match="level is a probability between 0 and 1"):
+            post.recovery(level=level)  # type: ignore[arg-type]
 
 
 def test_an_error_with_no_spread_is_inside_or_not():
@@ -605,15 +606,6 @@ def test_an_error_with_no_spread_is_inside_or_not():
     np.testing.assert_array_equal(table["coverage"].to_numpy(), [1.0, 0.0])
 
 
-def _warnings(caplog) -> list[str]:
-    """The WARNING lines fips logged."""
-    return [
-        r.getMessage()
-        for r in caplog.records
-        if r.name.startswith("fips") and r.levelno == logging.WARNING
-    ]
-
-
 def test_a_variance_below_zero_by_roundoff_is_zero_and_below_that_nan(caplog):
     """Half the roundoff below zero is a standard deviation of 0; twice the roundoff below is NaN, with one warning."""
     scale = np.array([4.0, 4.0, 4.0, 4.0, 100.0])
@@ -624,7 +616,7 @@ def test_a_variance_below_zero_by_roundoff_is_zero_and_below_that_nan(caplog):
     with caplog.at_level(logging.WARNING, logger="fips"):
         std = _std(variance, scale, "test variances")
     np.testing.assert_array_equal(std, [1.0, 0.0, 0.0, np.nan, 0.0])
-    (line,) = _warnings(caplog)
+    (line,) = fips_warnings(caplog)
     assert "1 of the 5 test variances are below zero" in line
     assert f"{-2.0 * roundoff[3]:.3g}" in line
 
@@ -672,7 +664,7 @@ def test_an_ill_conditioned_problem_warns_nothing(caplog):
             for table in (post.recovery(), post.recovery(W=totals)):
                 assert table[["std", "posterior_std"]].notna().all(axis=None)
     # the mismatch's condition number is the one thing to warn of, once per solve
-    warned = _warnings(caplog)
+    warned = fips_warnings(caplog)
     assert len(warned) == 2
     assert all("condition number" in message for message in warned)
 
@@ -723,14 +715,14 @@ def test_recovery_of_a_prior_that_is_not_positive_semidefinite_is_nan(caplog):
     with caplog.at_level(logging.WARNING, logger="fips"):
         table = post.recovery(W=W)
     assert table[["std", "posterior_std", "coverage"]].isna().all(axis=None)
-    lines = _warnings(caplog)
+    lines = fips_warnings(caplog)
     assert len(lines) == 2
     assert "1 of the 1 error variances" in lines[0]
     assert "1 of the 1 posterior variances" in lines[1]
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="fips"):
         each = post.recovery()  # each element's variance is positive
-    assert not _warnings(caplog)
+    assert not fips_warnings(caplog)
     assert each[["std", "posterior_std", "coverage"]].notna().all(axis=None)
 
 
@@ -750,7 +742,7 @@ def test_recovery_of_a_semidefinite_problem_warns_nothing(analytic_form, caplog)
     obs_cov = np.block(
         [[by_site, np.zeros((8, 4))], [np.zeros((4, 8)), 0.5 * np.eye(4)]]
     )
-    if analytic_form is analytic.Whitened:
+    if analytic_form is _shared.Whitened:
         problem = arrays.problem(prior_cov=Covariance(singular, STATE))
     else:
         problem = arrays.problem()
@@ -771,7 +763,7 @@ def test_recovery_of_a_semidefinite_problem_warns_nothing(analytic_form, caplog)
             post.recovery(world, W=W),
             post.recovery(world, truth=Vector(1.5 * arrays.x0, STATE), W=W),
         ]
-    assert not _warnings(caplog)
+    assert not fips_warnings(caplog)
     for table in tables:
         assert table[["std", "posterior_std", "coverage"]].notna().all(axis=None)
     # in the world, the differences and the bias have no prior spread
@@ -819,7 +811,7 @@ def test_recovery_allocates_nothing_n_by_n_or_m_by_m(form):
 
     H = sp.random(m, n, density=0.05, random_state=1, format="csr")
     post = fips.solve(problem(H, 0.1))
-    expected = analytic.Whitened if form == "whitened" else analytic.Information
+    expected = _shared.Whitened if form == "whitened" else _shared.Information
     assert isinstance(post._solution, expected)
     if form == "whitened":
         assert isinstance(post.problem.prior_cov.data, KroneckerOperator)

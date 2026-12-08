@@ -44,7 +44,8 @@ from fips.linalg import (
     as_linear_operator,
     dottest,
 )
-from fips.linalg.kronecker import _KroneckerRoot
+from fips.linalg.kronecker import _KroneckerDraw
+from tests.helpers import close
 
 TIMES = pd.date_range("2024-01-01", periods=4, freq="D")
 LATS = [40.0, 40.5, 41.0]
@@ -554,13 +555,15 @@ def test_solve_of_a_factor_off_positive_definite_falls_back(caplog):
 
 @FORMS
 def test_scalar_arithmetic(which):
-    """A positive scalar keeps the factors; a negative one gives the dense matrix."""
+    """A scalar that is not negative (zero too) keeps the factors; a negative one gives the dense matrix."""
     op = OPS[which]
     S = op.dense()
     for result, expected in [
         (op * 4.0, 4.0 * S),
         (2.0 * op, 2.0 * S),
         (op / 4.0, S / 4.0),
+        (0 * op, 0.0 * S),
+        (op * 0.0, 0.0 * S),
     ]:
         assert isinstance(result, KroneckerOperator)
         np.testing.assert_allclose(result.dense(), expected, rtol=1e-14)
@@ -647,7 +650,7 @@ class TestSqrt:
         S = op.dense()
         monkeypatch.setattr(KroneckerOperator, "dense", _refuse)
         R = op.sqrt()
-        assert isinstance(R, _KroneckerRoot) and R.shape == op.shape
+        assert isinstance(R, _KroneckerDraw) and R.shape == op.shape
         Rd = R.dense()  # through matmat on the identity, not the operator's dense
         np.testing.assert_allclose(Rd @ Rd.T, S, rtol=1e-12, atol=1e-13)
         rng = np.random.default_rng(8)
@@ -681,10 +684,10 @@ class TestSqrt:
     def test_zero_std_and_indefinite_factor_raise(self):
         """A zero standard deviation or a factor that is not positive-definite has no root."""
         op = KroneckerOperator([np.eye(2), np.eye(2)], std=[1.0, 0.0, 1.0, 1.0])
-        with pytest.raises(np.linalg.LinAlgError, match="zero"):
+        with pytest.raises(np.linalg.LinAlgError, match="not positive-definite"):
             op.sqrt()
         op = KroneckerOperator([np.array([[1.0, 2.0], [2.0, 1.0]]), np.eye(2)])
-        with pytest.raises(np.linalg.LinAlgError, match="not positive-definite"):
+        with pytest.raises(np.linalg.LinAlgError, match="not positive"):
             op.sqrt()
 
 
@@ -960,7 +963,7 @@ class TestCovarianceOnFactors:
         assert isinstance(problem.prior_cov.data, KroneckerOperator)
         post = fips.solve(problem)
         ref = fips.solve(Problem(prior_cov=_dense_cov(op, _product()), **inputs))
-        _close(post.estimate.values, ref.estimate.values, "estimate")
+        close(post.estimate.values, ref.estimate.values, "estimate")
 
     def test_problem_with_a_new_label_raises(self):
         """A state label the covariance does not have raises, naming it: no zero fill."""
@@ -1045,15 +1048,6 @@ POSTERIOR_OUTPUTS = [
 ]  # fmt: skip
 
 
-def _close(actual, expected, what):
-    """Compare at 1e-10 relative, with an absolute floor of 1e-10 of the largest entry."""
-    expected = np.asarray(expected, dtype=float)
-    floor = 1e-10 * max(np.abs(expected).max(), 1.0)
-    np.testing.assert_allclose(
-        np.asarray(actual, dtype=float), expected, rtol=1e-10, atol=floor, err_msg=what
-    )
-
-
 def _problem_inputs(state_index, sparse_h: bool, seed: int = 11):
     """The obs, prior, H, S_z and offset of a small problem on `state_index`."""
     rng = np.random.default_rng(seed)
@@ -1093,7 +1087,7 @@ def _compare(post, ref):
         elif hasattr(value, "index"):
             assert value.index.equals(expected.index), name
             value, expected = value.values, expected.values
-        _close(value, expected, f"posterior {name}")
+        close(value, expected, f"posterior {name}")
 
 
 @pytest.mark.parametrize("sparse_h", [False, True], ids=["dense H", "sparse H"])

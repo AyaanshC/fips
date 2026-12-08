@@ -28,7 +28,8 @@ from fips.linalg import (
     dottest,
     forms,
 )
-from fips.linalg.kronecker import _KroneckerRoot
+from fips.linalg.kronecker import _KroneckerDraw
+from tests.helpers import close
 
 RTOL = 1e-12
 
@@ -133,6 +134,11 @@ class TestEachForm:
         ]:
             assert type(result) is np.ndarray
             np.testing.assert_allclose(result, expected, rtol=RTOL)
+        # ``@`` skips SciPy's checks for an array, and gives its products exactly
+        np.testing.assert_array_equal(op @ x, op.matvec(x))
+        np.testing.assert_array_equal(op @ X, op.matmat(X))
+        with pytest.raises(ValueError):  # SciPy's message, which differs by version
+            op @ rng.standard_normal(5)
 
     def test_products_with_a_column(self, form):
         """
@@ -193,14 +199,16 @@ class TestEachForm:
         assert make(form, A).logdet() == pytest.approx(expected, rel=1e-12)
 
     def test_sqrt(self, form):
-        """``sqrt`` gives ``L`` with ``L L^T = A``: a diagonal stays diagonal, blocks stay blocks."""
+        """``sqrt`` gives ``L`` with ``L L^T = A`` in the form's own kind: the root a draw is made with."""
         A = square(form, np.random.default_rng(14))
-        L = make(form, A).sqrt()
-        kinds = {"diagonal": DiagonalOperator, "block": BlockDiagonalOperator}
-        assert type(L) is kinds.get(form, DenseOperator)
+        op = make(form, A)
+        L = op.sqrt()
+        assert type(L) is (DenseOperator if form == "matrix_free" else KIND[form])
+        # a block diagonal form gives its blocks' roots
+        assert L is op._root or form == "block"
         np.testing.assert_allclose(L.dense() @ L.dense().T, A, rtol=1e-12)
-        # The lower Cholesky factor (of each block)
-        np.testing.assert_allclose(L.dense(), np.linalg.cholesky(A), rtol=1e-12)
+        if form != "sparse":  # the lower Cholesky factor (of each block)
+            np.testing.assert_allclose(L.dense(), np.linalg.cholesky(A), rtol=1e-12)
 
     def test_scalar_arithmetic_keeps_form(self, form):
         """``*``, ``/`` and negation by a scalar keep the form."""
@@ -325,6 +333,34 @@ def test_dense_solver_keeps_ldl_fallback(caplog):
         x = substitute(np.array([3.0, 3.0]))
     np.testing.assert_allclose(x, [1.0, 1.0], rtol=RTOL)
     assert any("non-positive-definite" in r.message for r in caplog.records)
+
+
+def test_dense_form_factors_once_for_logdet_condition_and_every_solver(monkeypatch):
+    """A dense form's log-determinant, condition number and solvers share one Cholesky factorization, and a pickle does not carry it."""
+    A = DenseOperator(spd_dense(np.random.default_rng(0), 6))
+    calls = []
+    real = forms.get_lapack_funcs
+
+    def counting(names, arrays, *args, **kwargs):
+        def count(f):
+            def factor(*a, **k):
+                calls.append("potrf")
+                return f(*a, **k)
+
+            return factor
+
+        funcs = real(names, arrays, *args, **kwargs)
+        return tuple(count(f) if f.__name__.endswith("potrf") else f for f in funcs)
+
+    monkeypatch.setattr(forms, "get_lapack_funcs", counting)
+    A.logdet()
+    A._correlation_condition()
+    b = np.arange(6.0)
+    first, second = A._solver(), A._solver()
+    np.testing.assert_array_equal(first(b), second(b))
+    np.testing.assert_allclose(A.array @ first(b), b, atol=1e-10)
+    assert calls == ["potrf"]
+    assert "_upper_factor" not in pickle.loads(pickle.dumps(A)).__dict__
 
 
 def test_dottest_catches_a_wrong_adjoint():
@@ -692,7 +728,7 @@ class TestBlockDiagonal:
         assert B.logdet() == pytest.approx(np.linalg.slogdet(A)[1], rel=1e-12)
         L = B.sqrt()
         assert isinstance(L, BlockDiagonalOperator)
-        kinds = [_KroneckerRoot, DenseOperator, DiagonalOperator]  # the factors' roots
+        kinds = [_KroneckerDraw, DenseOperator, DiagonalOperator]  # the factors' roots
         assert [type(b) for b in L.blocks] == kinds
         np.testing.assert_allclose(L.dense() @ L.dense().T, A, rtol=1e-12, atol=1e-14)
 
@@ -736,6 +772,34 @@ class TestBlockDiagonal:
         out = B._select(np.array(rows), np.array(cols))
         assert isinstance(out, DenseOperator)
         np.testing.assert_allclose(out.dense(), masked(A, rows, cols))
+
+    def test_an_off_diagonal_selection_never_forms_the_whole_matrix(self, monkeypatch):
+        """Entries between blocks come from products of the chosen columns: no block diagonal or Kronecker form is made dense."""
+        B, A = block_operator()
+
+        def refuse(self):
+            raise AssertionError("formed the whole matrix")
+
+        monkeypatch.setattr(BlockDiagonalOperator, "dense", refuse)
+        monkeypatch.setattr(KroneckerOperator, "dense", refuse)
+        for rows, cols in [
+            ([0, 1, 5], [9, 10]),  # a Kronecker block by a diagonal one: zeros
+            ([10, 9], [3, 0, 7]),
+            ([0, -1, 4], [8, 2, -1, 2]),  # across blocks, with -1 and a repeat
+        ]:
+            out = B._select(np.array(rows), np.array(cols))
+            np.testing.assert_allclose(out.dense(), masked(A, rows, cols), atol=1e-15)
+
+    def test_a_block_diagonal_block_is_replaced_by_its_blocks(self):
+        """A block diagonal made of block diagonals is flat, so its sum with a flat one stays block diagonal."""
+        B, A = block_operator()
+        nested = BlockDiagonalOperator(
+            [BlockDiagonalOperator(B.blocks[:2]), B.blocks[2]]
+        )
+        assert nested.blocks == B.blocks
+        total = nested + B
+        assert type(total) is BlockDiagonalOperator
+        np.testing.assert_allclose(total.dense(), 2 * A, rtol=1e-12)
 
     def test_HSHT_with_a_sparse_jacobian(self):
         """``H @ S @ H.T`` with a sparse ``H`` equals the dense product, unlabeled and labeled."""
@@ -805,6 +869,83 @@ class TestAsLinearOperator:
         """A 1D array is refused, with a pointer to DiagonalOperator."""
         with pytest.raises(ValueError, match="DiagonalOperator"):
             as_linear_operator(np.ones(3))
+
+    _FRAME = pd.DataFrame(
+        [[1.0, 0.0], [0.0, 2.0]], index=["y", "x"], columns=["x", "y"]
+    )
+    _SERIES = pd.Series([1.0, 2.0], index=["y", "x"])
+    _COMPLEX = np.array([[1.0 + 2.0j, 0.0], [0.0, 1.0]])
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda: DenseOperator(TestAsLinearOperator._FRAME),
+            lambda: DiagonalOperator(TestAsLinearOperator._SERIES),
+            lambda: as_linear_operator(TestAsLinearOperator._FRAME),
+            lambda: BlockDiagonalOperator([TestAsLinearOperator._FRAME]),
+            lambda: DenseOperator(np.eye(2)) + TestAsLinearOperator._FRAME,
+            lambda: KroneckerOperator([TestAsLinearOperator._FRAME]),
+            lambda: KroneckerOperator([np.eye(2)], std=TestAsLinearOperator._SERIES),
+        ],
+        ids=[
+            "dense",
+            "diagonal",
+            "as_linear_operator",
+            "block",
+            "sum",
+            "kronecker",
+            "std",
+        ],
+    )
+    def test_pandas_refused(self, build):
+        """A form has no labels, so a DataFrame or Series is refused, not read by position (#297)."""
+        with pytest.raises(TypeError, match="from_frame"):
+            build()
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda: DenseOperator(TestAsLinearOperator._COMPLEX),
+            lambda: DiagonalOperator(np.array([1.0 + 2.0j, 1.0])),
+            lambda: SparseOperator(sp.csr_array(TestAsLinearOperator._COMPLEX)),
+            lambda: as_linear_operator(TestAsLinearOperator._COMPLEX),
+            lambda: as_linear_operator(sp.eye(2, dtype=complex)),
+            lambda: BlockDiagonalOperator([TestAsLinearOperator._COMPLEX]),
+            lambda: KroneckerOperator([TestAsLinearOperator._COMPLEX]),
+            lambda: MatrixFreeOperator(aslinearoperator(TestAsLinearOperator._COMPLEX)),
+        ],
+        ids=[
+            "dense",
+            "diagonal",
+            "sparse",
+            "as_linear_operator",
+            "sparse_diagonal",
+            "block",
+            "kronecker",
+            "matrix_free",
+        ],
+    )
+    def test_complex_refused(self, build):
+        """The forms are real: complex data raise rather than lose the imaginary part (#297)."""
+        with pytest.raises(TypeError, match="real"):
+            build()
+
+    def test_a_frame_is_read_by_label(self):
+        """The labeled way in: a frame in another order is the same operator; wrong labels raise."""
+        space = Space({"s": pd.Index(["x", "y"], name="k")})
+        frame = self._FRAME.rename_axis(index="k", columns="k")
+        op = Operator.from_frame(frame, row_block="s", col_block="s").align(
+            space, space
+        )
+        np.testing.assert_array_equal(op.dense(), [[0.0, 2.0], [1.0, 0.0]])
+        ordered = frame.loc[["x", "y"], ["x", "y"]]
+        same = Operator.from_frame(ordered, row_block="s", col_block="s").align(
+            space, space
+        )
+        np.testing.assert_array_equal(op.dense(), same.dense())
+        wrong = Space({"s": pd.Index(["x", "z"], name="k")})
+        with pytest.raises(ValueError, match="z"):
+            Operator.from_frame(frame, row_block="s", col_block="s").align(wrong, wrong)
 
     def test_operator_copies_a_float_array(self):
         """A labeled Operator holds its own copy of a float64 array."""
@@ -1123,15 +1264,6 @@ COMBINATIONS = [
 ]
 
 
-def _close(actual, expected, what):
-    """Compare at 1e-10 relative, with an absolute floor of 1e-10 of the largest entry."""
-    expected = np.asarray(expected, dtype=float)
-    floor = 1e-10 * max(np.abs(expected).max(), 1.0)
-    np.testing.assert_allclose(
-        np.asarray(actual, dtype=float), expected, rtol=1e-10, atol=floor, err_msg=what
-    )
-
-
 def _assert_same_posterior(post, ref) -> None:
     """Every Posterior output of `post` matches `ref`."""
     for name in POSTERIOR_OUTPUTS:
@@ -1149,7 +1281,7 @@ def _assert_same_posterior(post, ref) -> None:
         elif hasattr(value, "index"):
             assert value.index.equals(expected.index), name
             value, expected = value.values, expected.values
-        _close(value, expected, f"posterior {name}")
+        close(value, expected, f"posterior {name}")
 
 
 @pytest.mark.parametrize("cov_shape", ["banded", "diagonal"])

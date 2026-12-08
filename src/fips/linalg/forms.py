@@ -18,6 +18,7 @@ from typing import Self, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
 import scipy.sparse as sp
 from numpy.linalg import LinAlgError
 from scipy.linalg import cholesky, eigh, solve
@@ -25,7 +26,6 @@ from scipy.linalg.lapack import get_lapack_funcs
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import LinearOperator as _SciPyLinearOperator
 from scipy.sparse.linalg import splu
-from scipy.sparse.linalg._interface import _CustomLinearOperator
 
 from fips._errors import warn
 
@@ -77,6 +77,23 @@ def _solve_psd(A: np.ndarray, B: np.ndarray) -> np.ndarray:
         )
         A = 0.5 * (A + A.T)
         return solve(A, B, assume_a="sym")
+
+
+def _refuse_labeled_or_complex(x) -> None:
+    """Raise TypeError for what a form would read wrongly: a pandas object (by position) or complex data."""
+    if isinstance(x, (pd.DataFrame, pd.Series, pd.Index)):
+        raise TypeError(
+            f"A fips.linalg form has no labels, so it would read a "
+            f"{type(x).__name__} by position. Build a labeled operator with "
+            "fips.Operator.from_frame (or Vector.from_series) and put it on the "
+            "spaces' labels with .align(rows, cols); for the values by "
+            "position, pass .to_numpy()."
+        )
+    if np.iscomplexobj(x):
+        raise TypeError(
+            "The fips.linalg forms are real (float64); complex data would "
+            "lose their imaginary part."
+        )
 
 
 def _as_array(B) -> np.ndarray:
@@ -309,7 +326,7 @@ class LinearOperator(_SciPyLinearOperator):
     form that is neither dense nor sparse also gets a SciPy sparse matrix in
     ``_matmat``, from a product with a :class:`SparseOperator`. A covariance
     form with a root cheaper than the Cholesky factor of its dense matrix
-    (the one a draw is made with) overrides ``_make_root``. A form that
+    (the one a draw is made with, and :meth:`sqrt`) overrides ``_make_root``. A form that
     keeps something out of its pickle (a cache) overrides ``__getstate__``
     starting from this class's, which leaves out SciPy's own attributes and
     the root a draw is made with.
@@ -341,6 +358,8 @@ class LinearOperator(_SciPyLinearOperator):
         state = self.__dict__.copy()
         state.pop("_xp", None)
         state.pop("_root", None)  # a cache, built again by the next draw
+        state.pop("_root_singular", None)  # set with it
+        state.pop("_upper_factor", None)  # a cache, built again by the next solve
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -351,7 +370,8 @@ class LinearOperator(_SciPyLinearOperator):
 
     # SciPy is not annotated, so pyrefly takes the type of each default it
     # infers (a private SciPy class) as the type an override must return.
-    def _transpose(self) -> "LinearOperator":  # pyrefly: ignore[bad-override]
+    # pyrefly: ignore[bad-override]
+    def _transpose(self) -> "LinearOperator":
         """Return the transpose; each form implements it."""
         raise NotImplementedError
 
@@ -398,7 +418,8 @@ class LinearOperator(_SciPyLinearOperator):
             out[:, cols < 0] = 0.0
             return DenseOperator._adopt(out)
         # SciPy is not annotated, so pyrefly finds no __getitem__ on a sparse array
-        out = csr[r][:, c]  # pyrefly: ignore[bad-index]
+        # pyrefly: ignore[bad-index]
+        out = csr[r][:, c]
         if (rows < 0).any() or (cols < 0).any():
             keep_r = sp.diags_array((rows >= 0).astype(float))
             keep_c = sp.diags_array((cols >= 0).astype(float))
@@ -485,8 +506,9 @@ class LinearOperator(_SciPyLinearOperator):
         so a loop over groups of columns pays for one factorization and holds
         no more than the right-hand side of the group at hand. The factor
         lives as long as the function: the form itself keeps none. A form
-        that already keeps its factors (diagonal, Kronecker) returns
-        :meth:`solve`.
+        that already keeps its factors (diagonal, Kronecker, and dense, whose
+        Cholesky factor is made once and shared by every solver, ``logdet``
+        and condition number) factors nothing here.
         """
         return self.solve
 
@@ -521,11 +543,13 @@ class LinearOperator(_SciPyLinearOperator):
         r"""
         Return a square root :math:`L` with :math:`L L^T` equal to this symmetric positive-definite form.
 
-        A diagonal form gives the diagonal of square roots, a block diagonal
-        one the root of each block, and a Kronecker one whose rows are the
-        whole product a root through its factors' Cholesky factors; every
-        other form the lower Cholesky factor of its dense matrix, as a
-        :class:`DenseOperator`.
+        The root a draw is made with, when it is square: the lower Cholesky
+        factor of a dense form, the diagonal of square roots of a diagonal one,
+        the Cholesky factor of each group of correlated rows of a sparse one,
+        the root of each block of a block diagonal one, and a Kronecker one
+        whose rows are the whole product a root through its factors' Cholesky
+        factors. A Kronecker form on part of its product gives the lower
+        Cholesky factor of its dense matrix, as a :class:`DenseOperator`.
 
         Returns
         -------
@@ -537,6 +561,13 @@ class LinearOperator(_SciPyLinearOperator):
         numpy.linalg.LinAlgError
             If the form is not positive-definite.
         """
+        root = self._root
+        if self._root_singular:
+            raise LinAlgError(
+                "The matrix is not positive-definite, so it has no Cholesky factor."
+            )
+        if root.shape == self.shape:
+            return root
         return DenseOperator._adopt(_cholesky(self.dense()))
 
     @cached_property
@@ -548,12 +579,14 @@ class LinearOperator(_SciPyLinearOperator):
         ``r``. Built once and kept (as ``KroneckerOperator._inverses`` is), by
         the first draw or by ``Covariance(...)``, whose positive semidefinite
         check it is, so a loop of draws factors once; ``__getstate__`` leaves it out.
+        Building it sets ``_root_singular``, whether the root is singular.
         """
-        return self._make_root()
+        root, self._root_singular = self._make_root()
+        return root
 
-    def _make_root(self) -> "LinearOperator":
+    def _make_root(self) -> tuple["LinearOperator", bool]:
         """
-        Return the root of the form: the Cholesky factor of its dense matrix, or its eigenvalue root when it is semi-definite.
+        Return the root of the form, the Cholesky factor of its dense matrix or its eigenvalue root when it is semi-definite, and whether it is singular.
 
         A form that is cheaper in another way overrides this. Raises
         :class:`~numpy.linalg.LinAlgError` if the form has a clearly negative eigenvalue.
@@ -566,12 +599,7 @@ class LinearOperator(_SciPyLinearOperator):
                 "eigendecomposition, with the eigenvalues below roundoff set to zero.",
                 *self.shape,
             )
-        return DenseOperator._adopt(R)
-
-    def _sample(self, rng: np.random.Generator) -> np.ndarray:
-        """Return one draw from ``N(0, S)``: the root times ``r`` standard normals from `rng`."""
-        R = self._root
-        return R.matvec(rng.standard_normal(R.shape[1]))
+        return DenseOperator._adopt(R), semidefinite
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
         """
@@ -610,6 +638,9 @@ class LinearOperator(_SciPyLinearOperator):
             scalar; an array for an array, as :meth:`matvec` and
             :meth:`matmat` give.
         """
+        if type(x) is np.ndarray and x.ndim in (1, 2) and len(x) == self.shape[1]:
+            # SciPy's checks cost more than a small product, and a sampler makes millions
+            return self._matvec(x).reshape(-1) if x.ndim == 1 else self._matmat(x)
         if isinstance(x, LinearOperator) or sp.issparse(x):
             return _product(self, as_linear_operator(x))
         if np.ndim(x) == 0:  # a scalar, or a 0-d array
@@ -631,14 +662,16 @@ class LinearOperator(_SciPyLinearOperator):
         return self.__rmatmul__(x)
 
     # Returns a LinearOperator, not SciPy's private class (see _transpose)
-    def __truediv__(self, other):  # pyrefly: ignore[bad-override]
+    # pyrefly: ignore[bad-override]
+    def __truediv__(self, other):
         """Return the form divided by a scalar."""
         if np.ndim(other) != 0:  # a scalar, or a 0-d array
             raise ValueError("Can only divide a form by a scalar.")
         return self._elementwise(lambda a: a / float(other))
 
     # Returns a LinearOperator, not SciPy's private class (see _transpose)
-    def __neg__(self):  # pyrefly: ignore[bad-override]
+    # pyrefly: ignore[bad-override]
+    def __neg__(self):
         """Return ``-self``."""
         return self._elementwise(lambda a: -a)
 
@@ -671,6 +704,9 @@ class DenseOperator(LinearOperator):
 
     Raises
     ------
+    TypeError
+        If `array` is a pandas object (its labels would be ignored: use
+        :meth:`fips.Operator.from_frame`) or complex.
     ValueError
         If `array` is not 2D.
 
@@ -689,6 +725,7 @@ class DenseOperator(LinearOperator):
     """The matrix, a read-only array."""
 
     def __init__(self, array: npt.ArrayLike):
+        _refuse_labeled_or_complex(array)
         self._hold(np.array(array, dtype=float))
 
     @classmethod
@@ -735,27 +772,48 @@ class DenseOperator(LinearOperator):
         """Return the read-only array the form holds, not a copy."""
         return self.array
 
-    def trace(self) -> float:
-        """Return the sum of the main diagonal."""
-        return float(np.trace(self.array))
+    @cached_property
+    def _upper_factor(self) -> np.ndarray | None:
+        """
+        The upper Cholesky factor in LAPACK's Fortran order, or None if the matrix is not positive-definite to working precision.
 
-    def solve(self, B) -> np.ndarray:
-        """Solve ``self @ X = B`` by Cholesky, falling back to ``LDL^T`` (see :meth:`LinearOperator.solve`)."""
-        return _solve_psd(self.array, _as_array(B))
+        Made once and kept, so that the log-determinant, the condition number
+        and every solver of the same matrix share one factorization (the
+        array is read-only); ``__getstate__`` leaves it out.
+        """
+        # LAPACK directly: SciPy's cho_factor returns a C-ordered factor, and
+        # cho_solve copies it to Fortran order at every call
+        (potrf,) = get_lapack_funcs(("potrf",), (self.array,))
+        factor, info = potrf(self.array, lower=False, clean=False)
+        return factor if info == 0 else None
+
+    def logdet(self) -> float:
+        """Return the log-determinant from the kept Cholesky factor (see :meth:`LinearOperator.logdet`)."""
+        factor = self._upper_factor
+        if factor is None:
+            raise LinAlgError(
+                "The matrix is not positive-definite, so it has no Cholesky factor."
+            )
+        return float(2.0 * np.log(np.diagonal(factor)).sum())
+
+    def _correlation_condition(self) -> float:
+        """Return the condition number from the kept Cholesky factor (see :func:`_dense_correlation_condition`)."""
+        factor = self._upper_factor
+        if factor is None:
+            return np.inf
+        return _dense_correlation_condition(self.array, factor.T)
 
     def _solver(self) -> Callable[[np.ndarray], np.ndarray]:
         """
-        Return the substitution of the Cholesky factor (see :meth:`LinearOperator._solver`).
+        Return the substitution of the kept Cholesky factor (see :meth:`LinearOperator._solver`).
 
         When roundoff has tipped the matrix off positive-definite it returns
         :meth:`solve`, which falls back to ``LDL^T`` with a logged warning.
         """
-        # LAPACK directly: SciPy's cho_factor returns a C-ordered factor, and
-        # cho_solve copies it to Fortran order at every call
-        potrf, potrs = get_lapack_funcs(("potrf", "potrs"), (self.array,))
-        factor, info = potrf(self.array, lower=False, clean=False)
-        if info != 0:
+        factor = self._upper_factor
+        if factor is None:
             return self.solve
+        (potrs,) = get_lapack_funcs(("potrs",), (self.array,))
 
         def substitute(B) -> np.ndarray:
             """Return ``self^-1 B``."""
@@ -805,6 +863,7 @@ class SparseOperator(LinearOperator):
     def __init__(self, matrix: "sp.spmatrix | sp.sparray"):
         if not sp.issparse(matrix):
             raise TypeError("A SparseOperator takes a SciPy sparse matrix.")
+        _refuse_labeled_or_complex(matrix)
         self._hold(_sparse_array(matrix, copy=True))
 
     @classmethod
@@ -819,7 +878,8 @@ class SparseOperator(LinearOperator):
         self.matrix = matrix
         self._freeze()
         # pyrefly reads SciPy's unannotated `shape` as possibly None (its initial value)
-        super().__init__(matrix.shape)  # pyrefly: ignore[bad-argument-type]
+        # pyrefly: ignore[bad-argument-type]
+        super().__init__(matrix.shape)
 
     def _freeze(self) -> None:
         """Make the matrix's data, indices and index pointers read-only."""
@@ -877,7 +937,8 @@ class SparseOperator(LinearOperator):
         ends = np.cumsum(np.bincount(label, minlength=count))
         starts = ends - np.bincount(label, minlength=count)
         # SciPy is not annotated, so pyrefly finds no __getitem__ on a sparse array
-        return order, starts, ends, sp.csr_array(A[order][:, order])  # pyrefly: ignore[bad-index]
+        # pyrefly: ignore[bad-index]
+        return order, starts, ends, sp.csr_array(A[order][:, order])
 
     def _correlation_condition(self) -> float:
         """Return the largest condition number of its independent groups of rows (see :meth:`LinearOperator._correlation_condition`)."""
@@ -886,11 +947,12 @@ class SparseOperator(LinearOperator):
         for a, b in zip(starts, ends, strict=True):
             if b - a > 1:
                 # pyrefly reads a slice of the array as the bare `sparray` (no toarray)
-                block = ordered[a:b, a:b].toarray()  # pyrefly: ignore[missing-attribute]
+                # pyrefly: ignore[missing-attribute]
+                block = ordered[a:b, a:b].toarray()
                 largest = max(largest, _dense_correlation_condition(block))
         return largest
 
-    def _make_root(self) -> "SparseOperator":
+    def _make_root(self) -> tuple["SparseOperator", bool]:
         """
         Return the root of each independent group of rows, as one sparse matrix.
 
@@ -908,11 +970,13 @@ class SparseOperator(LinearOperator):
         # the groups of one row, all at once: the root is the square root of the entry
         alone = starts[sizes == 1]
         variances, semidefinite = _clip_eigenvalues(ordered.diagonal()[alone])
+        singular = not np.all(variances)
         roots = np.sqrt(variances)
         rows, cols, vals = [order[alone]], [order[alone]], [roots]
         for a, b in zip(starts[sizes > 1], ends[sizes > 1], strict=True):
             # pyrefly reads a slice of the array as the bare `sparray` (no toarray)
-            block = ordered[a:b, a:b].toarray()  # pyrefly: ignore[missing-attribute]
+            # pyrefly: ignore[missing-attribute]
+            block = ordered[a:b, a:b].toarray()
             R, semi = _dense_root(block)
             semidefinite = semidefinite or semi
             i, j = np.nonzero(R)
@@ -933,7 +997,7 @@ class SparseOperator(LinearOperator):
             shape=(n, n),
         )
         root.eliminate_zeros()
-        return SparseOperator._adopt(root)
+        return SparseOperator._adopt(root), singular or semidefinite
 
     def dense(self) -> np.ndarray:
         """Return the form as a dense NumPy array."""
@@ -998,6 +1062,9 @@ class DiagonalOperator(LinearOperator):
 
     Raises
     ------
+    TypeError
+        If `values` is a pandas object (its labels would be ignored: use
+        :meth:`fips.Covariance.diagonal`) or complex.
     ValueError
         If `values` is not 1D.
 
@@ -1015,6 +1082,7 @@ class DiagonalOperator(LinearOperator):
     """The diagonal, a read-only array."""
 
     def __init__(self, values: npt.ArrayLike):
+        _refuse_labeled_or_complex(values)
         self._hold(np.array(values, dtype=float))
 
     @classmethod
@@ -1090,30 +1158,27 @@ class DiagonalOperator(LinearOperator):
         """Return 1: a diagonal scaled to ones on its diagonal is the identity."""
         return 1.0
 
-    def _make_root(self) -> "DiagonalOperator":
-        """Return the diagonal of square roots; an entry negative by roundoff is zero (a draw from it is 0)."""
+    def _make_root(self) -> tuple["DiagonalOperator", bool]:
+        """Return the diagonal of square roots, an entry negative by roundoff zero (a draw from it is 0), and whether one was; a zero variance alone keeps :meth:`sqrt` (its root has a zero)."""
         values, clipped = _clip_eigenvalues(self.values)
         if clipped:
             logger.info(
                 "The diagonal covariance has an entry below zero by roundoff; "
                 "a draw gives it zero."
             )
-        return DiagonalOperator._adopt(np.sqrt(values))
-
-    def sqrt(self) -> "DiagonalOperator":
-        """Return the diagonal of square roots."""
-        if (self.values < 0).any():
-            raise LinAlgError("The diagonal has a negative entry.")
-        return DiagonalOperator._adopt(np.sqrt(self.values))
+        return DiagonalOperator._adopt(np.sqrt(values)), clipped
 
 
 def _has_adjoint(op: _SciPyLinearOperator) -> bool:
     """Return whether a SciPy linear operator can apply its transpose: one made with ``rmatvec`` or ``rmatmat``, or a subclass that writes either or its adjoint."""
-    if isinstance(op, _CustomLinearOperator):
-        return any(
-            getattr(op, f"_CustomLinearOperator__{name}_impl", None) is not None
-            for name in ("rmatvec", "rmatmat")
-        )
+    # SciPy keeps the functions of LinearOperator(shape, matvec=..., rmatvec=...) in
+    # private attributes; were they renamed, the class check below passes it
+    names = (
+        "_CustomLinearOperator__rmatvec_impl",
+        "_CustomLinearOperator__rmatmat_impl",
+    )
+    if hasattr(op, names[0]):
+        return any(getattr(op, name, None) is not None for name in names)
     base = _SciPyLinearOperator
     return any(
         getattr(type(op), name) is not getattr(base, name)
@@ -1153,8 +1218,9 @@ class MatrixFreeOperator(LinearOperator):
     Raises
     ------
     TypeError
-        If `op` is not a SciPy linear operator, is a fips form already, or
-        has no ``rmatvec`` (nor ``rmatmat``, nor an adjoint of its own).
+        If `op` is not a SciPy linear operator, is a fips form already, has a
+        complex dtype, or has no ``rmatvec`` (nor ``rmatmat``, nor an adjoint
+        of its own).
 
     See Also
     --------
@@ -1187,6 +1253,7 @@ class MatrixFreeOperator(LinearOperator):
                 "MatrixFreeOperator wraps a SciPy LinearOperator that is not a "
                 f"fips form, got {type(op).__name__}."
             )
+        _refuse_labeled_or_complex(op)
         if not _has_adjoint(op):
             raise TypeError(
                 "MatrixFreeOperator needs the transpose's products too: this SciPy "
@@ -1417,6 +1484,9 @@ def as_linear_operator(x: LinearOperatorLike) -> LinearOperator:
 
     Raises
     ------
+    TypeError
+        If `x` is a pandas object, whose labels would be ignored (build a
+        labeled operator with :meth:`fips.Operator.from_frame`), or complex.
     ValueError
         If `x` is not 2D. A diagonal given as its values is a
         :class:`DiagonalOperator`.
@@ -1433,6 +1503,7 @@ def as_linear_operator(x: LinearOperatorLike) -> LinearOperator:
     """
     if isinstance(x, LinearOperator):
         return x
+    _refuse_labeled_or_complex(x)
     if isinstance(x, _SciPyLinearOperator):
         return MatrixFreeOperator(x)
     # isinstance, not issparse: the type checker narrows only this one

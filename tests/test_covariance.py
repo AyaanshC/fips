@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 import scipy.linalg
 import scipy.sparse as sp
+import scipy.sparse.linalg
 
 from fips import (
     Constant,
@@ -34,8 +35,11 @@ from fips.linalg import (
     DenseOperator,
     DiagonalOperator,
     KroneckerOperator,
+    LinearOperator,
+    MatrixFreeOperator,
     SparseOperator,
 )
+from tests.helpers import spd
 
 # ---------------------------------------------------------------------------
 # Covariance
@@ -46,15 +50,9 @@ SITES = Space({"bias": pd.Index(["A", "B"], name="site")})
 OTHER = Space({"other": pd.Index([1, 2], name="id")})
 
 
-def _spd(rng, n: int) -> np.ndarray:
-    """A random symmetric positive-definite matrix of size `n`, well conditioned."""
-    B = rng.standard_normal((n, n))
-    return B @ B.T + n * np.eye(n)
-
-
 def _corr(rng, n: int) -> np.ndarray:
     """A random correlation matrix of size `n`."""
-    A = _spd(rng, n)
+    A = spd(rng, n)
     d = np.sqrt(np.diag(A))
     return A / d[:, None] / d[None, :]
 
@@ -73,7 +71,7 @@ def _covariances() -> dict[str, Covariance]:
     flux = Covariance(kron, CELLS)
     bias = Covariance.diagonal([0.5, 2.0], SITES)
     return {
-        "dense": Covariance(_spd(rng, 6), CELLS, name="prior_error"),
+        "dense": Covariance(spd(rng, 6), CELLS, name="prior_error"),
         "sparse": Covariance(tridiagonal, CELLS, name="prior_error"),
         "diagonal": Covariance.diagonal(rng.uniform(0.5, 2.0, 6), CELLS),
         "kronecker": flux,
@@ -124,7 +122,7 @@ class TestConstruction:
 
     def test_one_space_on_both_axes(self):
         """The space labels the rows and the columns; the form is kept."""
-        A = _spd(np.random.default_rng(1), 6)
+        A = spd(np.random.default_rng(1), 6)
         S = Covariance(A, CELLS, name="prior_error")
         assert isinstance(S, Operator)
         assert S.space is CELLS and S.rows is CELLS and S.cols is CELLS
@@ -168,7 +166,7 @@ class TestConstruction:
 
     def test_from_frame_puts_the_columns_in_the_rows_order(self):
         """``from_frame`` reads the labels and reorders the columns to the rows."""
-        A = _spd(np.random.default_rng(2), 6)
+        A = spd(np.random.default_rng(2), 6)
         labels = CELLS.select("flux")
         order = np.array([3, 0, 5, 1, 4, 2])
         frame = _frame(A, labels).iloc[:, order]
@@ -182,7 +180,7 @@ class TestConstruction:
         """A frame with a ``block`` level on both axes, blocks in another order on the columns."""
         rng = np.random.default_rng(3)
         space = Space({"flux": CELLS.select("flux"), "bias": SITES.select("bias")})
-        A = _spd(rng, 8)
+        A = spd(rng, 8)
         frame = _frame(A, space.index)
         columns = np.r_[6, 7, rng.permutation(6)]
         S = Covariance.from_frame(frame.iloc[:, columns])
@@ -205,7 +203,7 @@ class TestConstruction:
     def test_from_blocks(self):
         """Blocks on the diagonal, zero between; the columns put in the rows' order."""
         rng = np.random.default_rng(4)
-        A, B = _spd(rng, 6), _spd(rng, 2)
+        A, B = spd(rng, 6), spd(rng, 2)
         flux, bias = CELLS.select("flux"), SITES.select("bias")
         blocks = {("flux", "flux"): _frame(A, flux), ("bias", "bias"): _frame(B, bias)}
         S = Covariance.from_blocks(blocks)
@@ -263,7 +261,7 @@ class TestConstruction:
         """Every label present, in any order, is not missing."""
         rng = np.random.default_rng(5)
         flux = CELLS.select("flux")
-        A = _spd(rng, 6)
+        A = spd(rng, 6)
         order = rng.permutation(6)
         S = Covariance.from_blocks(
             {("flux", "flux"): _frame(A[np.ix_(order, order)], flux[order])},
@@ -284,7 +282,7 @@ class TestOwnsItsData:
 
     def test_editing_the_input_changes_nothing(self):
         """Writing into the matrix handed over leaves the covariance as it was."""
-        A = _spd(np.random.default_rng(1), 6)
+        A = spd(np.random.default_rng(1), 6)
         S = Covariance(A, CELLS)
         before = S.dense()
         A.fill(-1.0)
@@ -320,7 +318,7 @@ class TestOwnsItsData:
 
     def test_block_diag_and_models_hold_read_only_arrays(self):
         """Covariances put side by side, and a model's build, hold read-only arrays."""
-        flux = Covariance(_spd(np.random.default_rng(2), 6), CELLS)
+        flux = Covariance(spd(np.random.default_rng(2), 6), CELLS)
         bias = Covariance.diagonal([1.0, 2.0], SITES)
         both = Covariance.block_diag(flux, bias)
         assert not both.data.blocks[0].array.flags.writeable
@@ -362,6 +360,84 @@ class TestDiagonal:
         np.testing.assert_array_equal(
             S.variances.values, _values_on(values, CELLS, other)
         )
+
+    def test_series_is_read_by_label(self):
+        """A Series in another order than the space puts each variance on its own label."""
+        variances = pd.Series(
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], index=CELLS.select("flux"), name="v"
+        )
+        shuffled = variances.sample(frac=1, random_state=3)
+        assert not shuffled.index.equals(variances.index)
+        S = Covariance.diagonal(shuffled, CELLS)
+        assert isinstance(S.data, DiagonalOperator)
+        assert S.space is CELLS
+        assert S.variances.to_series("flux").to_dict() == variances.to_dict()
+        np.testing.assert_array_equal(S.variances.values, variances.to_numpy())
+
+    def test_series_on_a_space_in_another_order(self):
+        """A Series and a space both shuffled: the variances follow the space."""
+        values = np.arange(1.0, 7.0)
+        series = pd.Series(values, index=CELLS.select("flux")).iloc[[2, 0, 5, 1, 4, 3]]
+        other = _shuffled(CELLS)
+        S = Covariance.diagonal(series, other)
+        np.testing.assert_array_equal(
+            S.variances.values, _values_on(values, CELLS, other)
+        )
+
+    def test_series_with_a_block_level(self):
+        """A Series with a ``block`` level on a space of several blocks, in any order."""
+        space = Space({"flux": CELLS.select("flux"), "bias": SITES.select("bias")})
+        flux = pd.Series(np.arange(1.0, 7.0), index=CELLS.select("flux"))
+        bias = pd.Series([10.0, 20.0], index=SITES.select("bias"))
+        series = Vector.from_blocks({"flux": flux, "bias": bias}).to_series()
+        S = Covariance.diagonal(series.iloc[::-1], space)
+        np.testing.assert_array_equal(
+            S.variances.values, [*np.arange(1.0, 7.0), 10.0, 20.0]
+        )
+
+    @pytest.mark.parametrize(
+        "series, match",
+        [
+            (
+                pd.Series([1.0, 2.0, 3.0, 4.0, 5.0], index=list("abcde")),
+                "missing from the Series: 'f'",
+            ),
+            (
+                pd.Series([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], index=list("abcdefg")),
+                "only in the Series: 'g'",
+            ),
+            (
+                pd.Series([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], index=list("abcdez")),
+                "(?s)missing from the Series: 'f'.*only in the Series: 'z'",
+            ),
+        ],
+        ids=["missing", "extra", "both"],
+    )
+    def test_series_on_other_labels_raises(self, series, match):
+        """A Series whose labels are not the space's, whatever its length, names the difference."""
+        series.index.name = "cell"
+        with pytest.raises(ValueError, match=match):
+            Covariance.diagonal(series, CELLS)
+
+    def test_series_of_the_right_length_on_other_labels_raises(self):
+        """The right number of variances on other labels raises, not read by position."""
+        series = pd.Series(
+            np.arange(6.0), index=pd.Index(list("uvwxyz"), name="cell"), name="v"
+        )
+        with pytest.raises(ValueError, match="do not have the same labels"):
+            Covariance.diagonal(series, CELLS)
+
+    def test_series_without_a_block_level_on_several_blocks_raises(self):
+        """Nothing says which block a Series' labels belong to when the space has two."""
+        space = Space({"flux": CELLS.select("flux"), "bias": SITES.select("bias")})
+        series = pd.Series(np.ones(6), index=CELLS.select("flux"))
+        with pytest.raises(ValueError, match="'block' level"):
+            Covariance.diagonal(series, space)
+
+    def test_series_needs_a_space(self):
+        """A Series with no space raises, as an array does."""
+        with pytest.raises(ValueError, match="needs `space`"):
+            Covariance.diagonal(pd.Series(np.ones(6), index=CELLS.select("flux")))
 
     @pytest.mark.parametrize(
         "values, space, match",
@@ -564,6 +640,14 @@ class TestArithmeticAndBlocks:
         np.testing.assert_allclose(total.dense(), S.dense() + np.eye(len(S.space)))
 
     @EACH_FORM
+    def test_builtin_sum_of_covariances(self, form):
+        """``sum`` starts from 0, so a covariance adds to it."""
+        S = COVS[form]
+        total = sum([S, S])
+        assert isinstance(total, Covariance)
+        np.testing.assert_allclose(total.dense(), 2 * S.dense())
+
+    @EACH_FORM
     def test_difference_is_an_operator(self, form):
         """A difference need not be positive semidefinite, so it is a plain operator with the right values."""
         S = COVS[form]
@@ -585,17 +669,18 @@ class TestArithmeticAndBlocks:
 
     @EACH_FORM
     def test_scalars_keep_a_covariance(self, form):
-        """``*`` and ``/`` by a positive scalar, and ``0 *``, give a covariance in the same form."""
+        """``*`` and ``/`` by a positive scalar, and ``*`` by zero, give a covariance in the same form."""
         S = COVS[form]
         for result, expected in [
             (S * 2.0, 2.0 * S.dense()),
             (3.0 * S, 3.0 * S.dense()),
             (S / 4.0, S.dense() / 4.0),
+            (S * 0.0, 0.0 * S.dense()),
+            (0 * S, 0.0 * S.dense()),
         ]:
             assert isinstance(result, Covariance) and result.space is S.space
             assert isinstance(result.data, FORM_TYPES[form])
             np.testing.assert_allclose(result.dense(), expected, rtol=1e-14)
-        assert isinstance(0.0 * S, Covariance)
 
     @EACH_FORM
     def test_negative_scalars_make_an_operator(self, form):
@@ -643,7 +728,7 @@ class TestArithmeticAndBlocks:
     def test_diagonal_block_of_a_dense_covariance(self):
         """A block of a dense covariance on two blocks is the dense block."""
         space = Space({"flux": CELLS.select("flux"), "bias": SITES.select("bias")})
-        A = _spd(np.random.default_rng(9), 8)
+        A = spd(np.random.default_rng(9), 8)
         S = Covariance(A, space)
         bias = S["bias", "bias"]
         assert isinstance(bias, Covariance)
@@ -758,7 +843,7 @@ class TestSymmetry:
 
     def _upper(self) -> np.ndarray:
         """A symmetric positive-definite matrix given by its upper triangle only."""
-        return np.triu(_spd(np.random.default_rng(7), 6))
+        return np.triu(spd(np.random.default_rng(7), 6))
 
     def test_dense_upper_triangle_raises(self):
         """An upper triangle is not the covariance; the message names the entries' labels."""
@@ -791,7 +876,7 @@ class TestSymmetry:
 
     def test_roundoff_is_accepted(self):
         """A difference below 1e-10 of the largest entry is roundoff, not an error."""
-        A = _spd(np.random.default_rng(8), 6)
+        A = spd(np.random.default_rng(8), 6)
         A[0, 1] += 1e-12 * np.abs(A).max()
         np.testing.assert_array_equal(Covariance(A, CELLS).dense(), A)
 
@@ -928,7 +1013,7 @@ class TestPositiveSemidefinite:
         rng = np.random.default_rng(11)
         if case == "zero variances":  # half the elements are known exactly
             A = np.zeros((30, 30))
-            A[:15, :15] = _spd(rng, 15)
+            A[:15, :15] = spd(rng, 15)
             return A
         if case == "rank deficient":  # rank 4: 26 eigenvalues of +-roundoff
             B = rng.standard_normal((30, 4))
@@ -943,7 +1028,7 @@ class TestPositiveSemidefinite:
             return np.kron(np.ones((6, 6)), T)
         if case == "zero block":
             A = np.zeros((30, 30))  # a bias block given as 0, beside the flux block
-            A[:10, :10] = _spd(rng, 10)
+            A[:10, :10] = spd(rng, 10)
             order = rng.permutation(30)
             return A[np.ix_(order, order)]
         if case == "gaussian kernel":  # positive semidefinite only to roundoff
@@ -982,7 +1067,7 @@ class TestPositiveSemidefinite:
         """The check is the root a draw uses: a draw after it factors nothing."""
         import fips.linalg.forms as forms
 
-        cov = Covariance(_spd(np.random.default_rng(2), 6), CELLS)
+        cov = Covariance(spd(np.random.default_rng(2), 6), CELLS)
         assert "_root" in cov.data.__dict__
 
         def refuse(A):
@@ -990,6 +1075,26 @@ class TestPositiveSemidefinite:
 
         monkeypatch.setattr(forms, "_dense_root", refuse)
         assert np.isfinite(cov.sample(rng=0).values).all()
+
+    def test_a_new_form_is_checked_and_a_matrix_free_one_is_not(self):
+        """A form fips does not know is checked through its dense root; only a matrix-free one is taken as given."""
+        A = self._indefinite()
+
+        class Written(LinearOperator):
+            def __init__(self):
+                super().__init__(A.shape)
+
+            def _matmat(self, X):
+                return A @ X
+
+            def _transpose(self):
+                return self
+
+        with pytest.raises(ValueError, match="not positive semi-definite"):
+            Covariance(Written(), self._space(len(A)))
+        free = Covariance(scipy.sparse.linalg.aslinearoperator(A), self._space(len(A)))
+        assert isinstance(free.data, MatrixFreeOperator)
+        assert "_root" not in free.data.__dict__
 
     def test_models_and_what_fips_computes_are_not_checked(self, monkeypatch):
         """A covariance a model builds, or fips computes, skips the check: it is positive semidefinite by construction."""

@@ -29,12 +29,12 @@ time and space, and 15 observations.
    import fips
 
    state = pd.MultiIndex.from_product(
-       [pd.date_range("2024-01-01", periods=4, freq="7D"), [40.5, 40.6], [-112.0, -111.9]],
-       names=["time", "lat", "lon"],
+       [pd.date_range("2024-01-01", periods=4, freq="7D"), [0.5, 1.5], [0.5, 1.5]],
+       names=["time", "x", "y"],
    )
    prior_cov = fips.Kronecker(
        fips.Exponential("time", "14D"),
-       fips.Exponential(["lat", "lon"], 10.0, metric="haversine"),
+       fips.Exponential(["x", "y"], 1.0),
    ).with_std(0.5)
 
 .. ipython:: python
@@ -46,13 +46,13 @@ time and space, and 15 observations.
 .. ipython:: python
 
    rng = np.random.default_rng(1)
-   obs_labels = pd.MultiIndex.from_product([["conc"], range(15)], names=["block", "obs_id"])
+   obs_labels = pd.MultiIndex.from_product([["obs"], range(15)], names=["block", "obs_id"])
    forward = fips.Operator.from_frame(
        pd.DataFrame(rng.uniform(0, 1, (15, len(state))), index=obs_labels, columns=state),
-       col_block="flux",
+       col_block="field",
    )
    problem = fips.Problem(
-       prior=fips.Vector.from_series(pd.Series(1.0, index=state), block="flux"),
+       prior=fips.Vector.from_series(pd.Series(1.0, index=state), block="field"),
        prior_cov=prior_cov,
        obs=fips.Vector.from_series(pd.Series(rng.normal(3.0, 1.0, 15), index=obs_labels)),
        obs_cov=fips.Independent().with_std(0.7),
@@ -62,8 +62,9 @@ time and space, and 15 observations.
 
 ``fips.solve(problem, method, **options)`` takes the method's name and its
 options; :func:`fips.available_methods` lists the names, and an unknown method
-or option raises with the names it knows. The analytic method's one option is
-``gamma``, the regularization factor (below).
+or option raises with the names it knows. The analytic method's options are
+those of :class:`~fips.methods.analytic.AnalyticOptions`; ``gamma`` is the
+regularization factor (below).
 
 
 The estimate and its uncertainty
@@ -128,7 +129,7 @@ variances summed:
 aggregates part of the state: labels a key cannot place are left out instead
 of raising (a Series that maps only one region's elements gives that region's
 total), and so are the blocks not named in ``blocks`` (a bias block next to
-the fluxes).
+the field).
 
 
 .. _posterior-draws:
@@ -204,15 +205,13 @@ r`, on :math:`S_z` as given (so it compares across gammas).
 prior, :math:`(\hat{x} - x_0)^T S_0^{-1} (\hat{x} - x_0)`. As gamma grows the
 first falls and the second rises; the corner of the curve (Hansen, 1992) is
 the gamma past which fitting the observations more closely costs much more
-departure from the prior:
+departure from the prior. Both are columns of
+:meth:`~fips.Posterior.summary`, with :attr:`~fips.Posterior.log_evidence`:
 
 .. ipython:: python
 
-   sweep = [post.with_gamma(g) for g in np.logspace(-2, 2, 9)]
-   pd.DataFrame(
-       [(p.options.gamma, p.data_misfit, p.state_misfit) for p in sweep],
-       columns=["gamma", "data_misfit", "state_misfit"],
-   ).round(3)
+   rows = [post.with_gamma(g).summary() for g in np.logspace(-2, 2, 9)]
+   pd.concat(rows, ignore_index=True)[["gamma", "data_misfit", "state_misfit"]].round(3)
 
 To choose gamma, or any other covariance hyperparameter, from the data instead, see
 :doc:`hyperparameters`.
@@ -278,26 +277,29 @@ the group's own block of the observation covariance, so they leave out its
 correlation with other groups' errors. Each is a rank update of
 :math:`\hat{S}` or :math:`S_0`, exact, with no problem solved again.
 
-A problem with two sites, and the worth of each to the total:
+Take the hourly problem of :doc:`problem` (two sites observed every hour for
+two days, three cells), ``hourly``, and the worth of each site to the total:
 
 .. ipython:: python
+   :suppress:
 
+   rng = np.random.default_rng(0)  # the same problem as on the problem page
    hours = pd.date_range("2024-01-01", periods=48, freq="h")
    labels = pd.MultiIndex.from_product([["A", "B"], hours], names=["site", "obs_time"])
-   ch4 = fips.Vector.from_series(pd.Series(rng.normal(2.0, 0.1, 96), index=labels), block="ch4")
-   flux = fips.Vector.from_series(pd.Series(1.0, index=pd.Index(["c0", "c1", "c2"], name="cell")), block="flux")
+   readings = fips.Vector.from_series(pd.Series(rng.normal(2.0, 0.1, 96), index=labels), block="obs")
+   field = fips.Vector.from_series(pd.Series(1.0, index=pd.Index(["c0", "c1", "c2"], name="cell")), block="field")
    hourly = fips.Problem(
-       prior=flux,
+       prior=field,
        prior_cov=fips.Independent().with_std(0.5),
-       obs=ch4,
+       obs=readings,
        obs_cov=fips.Independent().with_std(0.05),
-       forward=fips.Operator(rng.uniform(0, 0.1, (96, 3)), ch4.space, flux.space),
+       forward=fips.Operator(rng.uniform(0, 0.1, (96, 3)), readings.space, field.space),
    )
 
 .. ipython:: python
 
    hourly_post = fips.solve(hourly)
-   total = fips.aggregate.sum(hourly.prior.space, by=pd.Series("all", index=hourly.prior.space.select("flux"), name="region"))
+   total = fips.aggregate.sum(hourly.prior.space, by=pd.Series("all", index=hourly.prior.space.select("field"), name="region"))
    hourly_post.data_worth(by="site", W=total).round(3)
 
 **Candidate observations** (a site or platform you might add) are their rows
@@ -308,8 +310,8 @@ most" is one call:
 
 .. ipython:: python
 
-   new_sites = fips.Space({"ch4": pd.MultiIndex.from_product([["C", "D"], hours], names=["site", "obs_time"])})
-   H_new = fips.Operator(rng.uniform(0, 0.1, (96, 3)), new_sites, flux.space)
+   new_sites = fips.Space({"obs": pd.MultiIndex.from_product([["C", "D"], hours], names=["site", "obs_time"])})
+   H_new = fips.Operator(rng.uniform(0, 0.1, (96, 3)), new_sites, field.space)
    hourly_post.candidate_worth(H_new, fips.Independent().with_std(0.05), by="site", W=total).round(3)
 
 The data worth needs an estimate linear in the observations: the analytic
@@ -341,8 +343,8 @@ with pandas, xarray or matplotlib:
 
 .. _repeated-inversions:
 
-Repeated inversions, logging and saving
----------------------------------------
+Repeated inversions
+-------------------
 
 **An inversion run many times** (one a month, a sweep over hyperparameters) is a
 function in your own code that builds the :class:`~fips.Problem` from your
@@ -361,12 +363,17 @@ hyperparameters, then :func:`fips.solve`:
    rows = [fips.solve(build_problem(config)).summary() for config in configs]
    table = pd.concat(rows, ignore_index=True)
 
+.. _warnings:
+
+Warnings and logging
+--------------------
+
 **fips's warnings show as Python warnings; the rest of its log is silent
 until you configure logging.** Several methods warn about things that change
 how far the answer can be trusted (a covariance close to singular, a prior
 wide against its bounds, draws that mix slowly, iterations that converge
 slowly). Each is a :class:`~fips.FipsWarning`, which Python prints once for
-each line of your code that leads to it, so you see it without hyperparameter
+each line of your code that leads to it, so you see it without setting
 anything up. :func:`warnings.filterwarnings` chooses what happens to them;
 in a loop of inversions, for example, make them errors so that no answer
 that drew one goes into the table unnoticed:
@@ -388,10 +395,31 @@ Configure logging to keep them with the rest of your program's log:
 
    logging.basicConfig(level=logging.WARNING)  # logging.INFO shows each solve's steps too
 
+.. _saving:
+
+Saving a result
+---------------
+
 **A problem and a posterior pickle** with the standard library
 (``pickle.dump(post, file)``). A posterior keeps its problem, its options and
 what the method kept from the solve, and rebuilds every output when it is
-read.
+read. **A pickle is for the same version of fips**: it holds fips's own
+classes and their fields, which change between releases, so one written by
+one version may not load under another.
+
+To keep a result past an upgrade, save the numbers, not the objects:
+:meth:`~fips.Posterior.summary` and :meth:`~fips.Posterior.uncertainty` are
+:class:`~pandas.DataFrame`\ s, and a :class:`~fips.Vector` (``post.estimate``,
+``problem.prior``) becomes a :class:`pandas.Series` with :meth:`~fips.Vector.to_series`,
+or an xarray object with :meth:`~fips.Vector.to_xarray` (the ``xarray``
+extra), which any format pandas or xarray writes can hold:
+
+.. code-block:: python
+
+   post.summary().to_csv("summary.csv")
+   post.uncertainty().to_csv("uncertainty.csv")
+   post.estimate.to_series().to_csv("estimate.csv")
+   post.estimate.to_xarray().to_netcdf("estimate.nc")
 
 
 How the analytic solve works

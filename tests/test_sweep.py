@@ -23,27 +23,10 @@ import pandas as pd
 import pytest
 
 import fips
-import fips.hyperparameters
+import fips._sweep
+from tests.helpers import correlated_problem
 
-
-def _problem(n=12, m=20, seed=3):
-    """A problem with a correlated prior and mismatch."""
-    rng = np.random.default_rng(seed)
-    state = fips.Space({"flux": pd.RangeIndex(n, name="cell")})
-    observed = fips.Space({"ch4": pd.RangeIndex(m, name="obs")})
-    Hm = rng.uniform(0, 1, (m, n)) * (rng.uniform(size=(m, n)) < 0.4)
-    x0 = rng.normal(size=n)
-    z = Hm @ x0 + 2.0 * rng.normal(size=m)
-    return fips.Problem(
-        fips.Vector(x0, state),
-        fips.Exponential("cell", 3.0).with_std(1.0),
-        fips.Vector(z, observed),
-        fips.Independent().with_std(0.5) + fips.Exponential("obs", 2.0).with_std(0.2),
-        fips.Operator(Hm, observed, state),
-    )
-
-
-PROBLEM = _problem()
+PROBLEM = correlated_problem()
 
 
 def build(s):
@@ -58,6 +41,19 @@ def build(s):
 
 
 GRID = {"std": [0.5, 1.0, 2.0], "length": [1.0, 3.0]}
+COLUMNS = [
+    "gamma",
+    "dofs",
+    "information_content",
+    "chi2",
+    "reduced_chi2",
+    "data_misfit",
+    "state_misfit",
+    "log_evidence",
+    "r2",
+    "rmse",
+    "uncertainty_reduction",
+]
 
 
 @pytest.fixture(scope="module")
@@ -72,10 +68,10 @@ def _same_as_solve(result, label, post):
         value = post._gamma if name == "gamma" else getattr(post, name)
         assert row[name] == pytest.approx(value, rel=1e-10, abs=1e-12), name
     np.testing.assert_allclose(
-        result.estimates[label].to_numpy(), post.estimate.values, rtol=1e-10
+        result.member_estimates[label].to_numpy(), post.estimate.values, rtol=1e-10
     )
     np.testing.assert_allclose(
-        result.variances[label].to_numpy(), post.variances.values, rtol=1e-10
+        result.member_variances[label].to_numpy(), post.variances.values, rtol=1e-10
     )
 
 
@@ -87,9 +83,9 @@ def test_each_member_is_the_problem_built_there_solved(result):
     assert list(result.table.index) == [
         (s, length) for s in GRID["std"] for length in GRID["length"]
     ]
-    assert result.table.columns.tolist() == list(fips.hyperparameters._COLUMNS)
-    assert result.estimates.columns.equals(result.table.index)
-    assert result.estimates.index.equals(PROBLEM.prior.space.index)
+    assert result.table.columns.tolist() == COLUMNS
+    assert result.member_estimates.columns.equals(result.table.index)
+    assert result.member_estimates.index.equals(PROBLEM.prior.space.index)
     for label in result.table.index:
         values = dict(zip(result.table.index.names, label, strict=True))
         _same_as_solve(result, label, fips.solve(build(values)))
@@ -134,19 +130,19 @@ def test_a_problems_scales_are_the_scaled_problem_solved(grid):
 
 @pytest.mark.parametrize(("n", "m"), [(12, 20), (20, 12)])
 def test_a_grid_over_gamma_solves_once(n, m, monkeypatch):
-    problem = _problem(n, m)
+    problem = correlated_problem(n, m)
     calls = []
-    real = fips.hyperparameters.solve
+    real = fips._sweep.solve
 
     def counted(*args, **kwargs):
         calls.append(kwargs.get("gamma"))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(fips.hyperparameters, "solve", counted)
+    monkeypatch.setattr(fips._sweep, "solve", counted)
     gammas = [0.1, 1.0, 3.0, 10.0]
     result = fips.sweep(problem, {"gamma": gammas})
     assert calls == [0.1]
-    monkeypatch.setattr(fips.hyperparameters, "solve", real)
+    monkeypatch.setattr(fips._sweep, "solve", real)
     for g in gammas:
         _same_as_solve(result, g, fips.solve(problem, gamma=g))
 
@@ -157,9 +153,9 @@ def test_a_grid_over_gamma_solves_once(n, m, monkeypatch):
 def test_the_uncertainty_of_the_kept_members(result):
     kept = result.table.index[result.table.index.get_level_values("std") >= 1.0]
     assert 1 < len(kept) < len(result.table)
-    table = result.uncertainty(kept)
-    estimates = np.column_stack([result.estimates[k] for k in kept])
-    variances = np.column_stack([result.variances[k] for k in kept])
+    table = result.uncertainty(members=kept)
+    estimates = np.column_stack([result.member_estimates[k] for k in kept])
+    variances = np.column_stack([result.member_variances[k] for k in kept])
     assert table.columns.tolist() == ["estimate", "posterior_std", "spread"]
     assert table.index.equals(PROBLEM.prior.space.index)
     np.testing.assert_allclose(table["estimate"], estimates.mean(axis=1), rtol=1e-14)
@@ -171,15 +167,40 @@ def test_the_uncertainty_of_the_kept_members(result):
     )
     every = result.uncertainty()
     np.testing.assert_allclose(
-        every["estimate"], result.estimates.to_numpy().mean(axis=1), rtol=1e-14
+        every["estimate"], result.member_estimates.to_numpy().mean(axis=1), rtol=1e-14
     )
+
+
+def test_a_filter_of_the_table_keeps_its_members(result):
+    mask = result.table["reduced_chi2"] < result.table["reduced_chi2"].median()
+    assert 0 < mask.sum() < len(mask)
+    by_mask = result.uncertainty(members=mask)
+    pd.testing.assert_frame_equal(
+        by_mask, result.uncertainty(members=result.table.index[mask])
+    )
+    pd.testing.assert_frame_equal(by_mask, result.uncertainty(members=mask.to_numpy()))
+
+
+def test_a_mask_of_the_wrong_index_or_length_is_refused(result):
+    mask = result.table["reduced_chi2"] < 1e9
+    with pytest.raises(ValueError, match="index of the sweep's table"):
+        result.uncertainty(members=mask.reset_index(drop=True))
+    with pytest.raises(ValueError, match="one value for each"):
+        result.uncertainty(members=mask.to_numpy()[:-1])
+    with pytest.raises(ValueError, match="labels of the sweep's table"):
+        result.uncertainty(members=mask & False)
+
+
+def test_the_members_are_given_by_keyword(result):
+    with pytest.raises(TypeError):
+        result.uncertainty(result.table.index[:2])
 
 
 def test_one_member_has_no_spread(result):
     best = result.table["log_evidence"].idxmax()
-    table = result.uncertainty([best])
+    table = result.uncertainty(members=[best])
     np.testing.assert_array_equal(table["spread"], 0.0)
-    np.testing.assert_allclose(table["estimate"], result.estimates[best], rtol=0)
+    np.testing.assert_allclose(table["estimate"], result.member_estimates[best], rtol=0)
 
 
 def test_at_solves_one_member_again(result):
@@ -198,7 +219,7 @@ def test_at_solves_one_member_again(result):
 @pytest.mark.parametrize("members", [[(9.0, 1.0)], [(0.5, 1.0), (0.5, 7.0)], []])
 def test_unknown_members_are_refused(result, members):
     with pytest.raises(ValueError, match="labels of the sweep's table"):
-        result.uncertainty(members)
+        result.uncertainty(members=members)
 
 
 def test_at_refuses_an_unknown_member(result):
@@ -226,7 +247,7 @@ def test_a_member_whose_state_is_in_another_order_is_aligned():
     result = fips.sweep(shuffled, {"length": [1.0, 3.0]})
     expected = fips.solve(build({"std": 1.0, "length": 3.0}))
     np.testing.assert_allclose(
-        result.estimates[3.0].to_numpy(), expected.estimate.values, rtol=1e-10
+        result.member_estimates[3.0].to_numpy(), expected.estimate.values, rtol=1e-10
     )
 
 
@@ -239,10 +260,42 @@ def test_a_column_the_method_cannot_give_is_nan():
     assert np.isfinite(result.table["reduced_chi2"]).all()
 
 
+def _scalar(post, name):
+    """The posterior's scalar `name`, or NaN where its method cannot give it."""
+    try:
+        return float(post._gamma if name == "gamma" else getattr(post, name))
+    except fips.UnavailableError:
+        return np.nan
+
+
+@pytest.mark.parametrize("method", ["analytic", "bounded"])
+def test_the_table_is_each_members_scalars_exactly(method):
+    def solved(s):
+        options = {"lower": 0.0} if method == "bounded" else {}
+        return fips.solve(build(s), method=method, **options)
+
+    result = fips.sweep(solved, GRID)
+    posts = [
+        solved(dict(zip(GRID, label, strict=True))) for label in result.table.index
+    ]
+    expected = pd.DataFrame(
+        [[_scalar(post, name) for name in COLUMNS] for post in posts],
+        index=result.table.index,
+        columns=COLUMNS,
+    )
+    pd.testing.assert_frame_equal(result.table, expected, check_exact=True)
+    assert posts[0].summary().columns.tolist() == [
+        "gamma",
+        "n_state",
+        "n_obs",
+        *COLUMNS[1:],
+    ]
+
+
 def test_the_result_pickles(result):
     back = pickle.loads(pickle.dumps(result))
     pd.testing.assert_frame_equal(back.table, result.table)
-    pd.testing.assert_frame_equal(back.estimates, result.estimates)
+    pd.testing.assert_frame_equal(back.member_estimates, result.member_estimates)
     assert repr(back) == "Sweep(hyperparameters=['std', 'length'], members=6)"
 
 

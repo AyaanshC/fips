@@ -38,6 +38,7 @@ Inverse problems in geophysics and atmospheric science often involve large state
 pip install fips            # the solver
 pip install "fips[viz]"     # with plot_comparison (matplotlib)
 pip install "fips[xarray]"  # with Vector.to_xarray
+pip install "fips[arviz]"   # with Posterior.to_inference_data (Python 3.12+)
 ```
 
 For development:
@@ -102,8 +103,8 @@ from fips.visualization import plot_comparison
 
 monthly = fips.aggregate.mean(prior.space, by="time")
 fig, ax = plot_comparison(
-    (monthly @ prior).to_series().droplevel("block").rename("prior"),
-    (monthly @ post.estimate).to_series().droplevel("block").rename("posterior"),
+    (monthly @ prior).to_series("flux").rename("prior"),
+    (monthly @ post.estimate).to_series("flux").rename("posterior"),
     errors=[problem.prior_cov.aggregate(monthly), post.cov(monthly)],
 )
 ```

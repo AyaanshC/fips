@@ -590,7 +590,7 @@ def test_no_recovery_but_trials():
     """The estimate is not claimed linear in the data (recovery refuses); trials runs on with_data."""
     problem = build(seed=17)
     post = fips.solve(problem, "variational")
-    with pytest.raises(TypeError, match="estimate_is_linear"):
+    with pytest.raises(TypeError, match="linear in the observations"):
         post.recovery(problem)
     table = post.trials(problem, 5, rng=0)
     assert len(table) == 5 * len(problem.prior)
@@ -712,7 +712,7 @@ def test_forward_model_with_data_and_no_with_gamma():
     """With a forward model, with_data solves again (the same as a fresh solve) and with_gamma refuses."""
     problem, _ = lognormal_problem(seed=3)
     post = fips.solve(problem, "variational", cg_tol=TIGHT, tol=1e-14)
-    with pytest.raises(TypeError, match="with_gamma"):
+    with pytest.raises(TypeError, match="another gamma"):
         post.with_gamma(2.0)
     obs = fips.Vector(problem.obs.values * 1.05, problem.obs.space)
     fresh = fips.solve(
@@ -799,6 +799,27 @@ def test_a_generator_is_used_as_given():
     assert rng.bit_generator.state != before
 
 
+@pytest.mark.parametrize("method", ["gauss_newton", "variational"])
+def test_a_model_that_cannot_run_at_the_prior_raises_its_own_error(method):
+    """Both iterative methods let the model's error through at the first state, rather than naming it a RuntimeError."""
+    _, problem = lognormal_problem(seed=1)
+    model = problem.forward
+
+    class Fails(Products):
+        def __call__(self, x):
+            raise ValueError("the model's own error")
+
+    broken = fips.Problem(
+        prior=problem.prior,
+        prior_cov=problem.prior_cov,
+        obs=problem.obs,
+        obs_cov=problem.obs_cov,
+        forward=Fails(model.H, model.reference, model.rows, model.cols),
+    )
+    with pytest.raises(ValueError, match="the model's own error"):
+        fips.solve(broken, method)
+
+
 def test_a_model_with_one_product_has_no_jacobian():
     """A model that writes jvp but not vjp (or neither) has no Jacobian, and says what to write."""
 
@@ -880,6 +901,11 @@ def test_a_matrix_free_operator_without_its_transpose_is_refused():
     np.testing.assert_allclose(by_rmatmat._transpose().dense(), A.T)
     for op in (aslinearoperator(A), aslinearoperator(A).T):
         assert dottest(MatrixFreeOperator(op))
+    # SciPy's private names for the functions gone (a rename): the check passes, not refuses
+    renamed = SciPyOperator(A.shape, matvec=lambda x: A @ x, rmatvec=lambda y: A.T @ y)
+    del renamed._CustomLinearOperator__rmatvec_impl
+    del renamed._CustomLinearOperator__rmatmat_impl
+    MatrixFreeOperator(renamed)
 
 
 def test_kronecker_and_block_roots_have_transposes():

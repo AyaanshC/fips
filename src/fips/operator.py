@@ -27,6 +27,7 @@ from fips.linalg import (
     DiagonalOperator,
     LinearOperator,
     LinearOperatorLike,
+    MatrixFreeOperator,
     SparseOperator,
     as_linear_operator,
 )
@@ -435,13 +436,16 @@ class Operator:
         Operator
             The assembled matrix: sparse if every block is sparse (or
             diagonal), or if its dense blocks leave it at most a quarter full
-            (a bias column beside a sparse Jacobian); dense otherwise. A
+            (a bias column beside a sparse Jacobian); products only if a
+            block is a :class:`~fips.linalg.MatrixFreeOperator`; dense otherwise. A
             labeled block keeps its form
             when it covers its blocks' labels (a pandas-sparse frame is
             sparse); a single block that covers both spaces keeps its form.
 
         Raises
         ------
+        KeyError
+            If `rows` or `cols` does not have a block a pair names.
         ValueError
             If a pair is given twice, a block's labels are found nowhere, two
             labeled matrices of a block have different labels and `rows` or
@@ -570,6 +574,26 @@ class Operator:
 
         if len(forms) == 1 and len(row_space.names) == len(col_space.names) == 1:
             return cls._build(next(iter(forms.values())), row_space, col_space, name)
+        if any(isinstance(form, MatrixFreeOperator) for form in forms.values()):
+            # a block of products stays products: it is placed by its selection,
+            # every other block by its entries, and the placed blocks are added
+            shape = (len(row_space), len(col_space))
+            placed = []
+            for (r, c), form in forms.items():
+                rs, cs = row_space.slice(r), col_space.slice(c)
+                if isinstance(form, MatrixFreeOperator):
+                    at_rows, at_cols = np.full(shape[0], -1), np.full(shape[1], -1)
+                    at_rows[rs] = np.arange(rs.stop - rs.start)
+                    at_cols[cs] = np.arange(cs.stop - cs.start)
+                    placed.append(form._select(at_rows, at_cols))
+                else:
+                    csr = form._csr()
+                    coo = sp.coo_array(
+                        sp.csr_array(form.dense()) if csr is None else csr
+                    )
+                    entries = (coo.data, (coo.row + rs.start, coo.col + cs.start))
+                    placed.append(_adopt(sp.csr_array(entries, shape=shape)))
+            return cls._build(sum(placed[1:], placed[0]), row_space, col_space, name)
         parts = {key: form._csr() for key, form in forms.items()}
         if any(part is None for part in parts.values()):
             # a dense block (a bias column beside a sparse Jacobian) keeps the
@@ -888,10 +912,6 @@ class Operator:
 
     def _combine(self, other: "Operator", sign: float) -> "Operator":
         """Return ``self + sign * other``, with `other` aligned to this operator's labels."""
-        if not isinstance(other, Operator):
-            raise TypeError(
-                f"An Operator adds an Operator, not {type(other).__name__}."
-            )
         theirs = other._on(self._rows, self._cols)
         total = self._data + theirs if sign > 0 else self._data - theirs
         # two covariances sum to a covariance; a difference, or a covariance and
@@ -924,7 +944,15 @@ class Operator:
         The difference of two covariances is a plain operator, since it need
         not be positive semidefinite.
         """
+        if not isinstance(other, Operator):
+            return NotImplemented
         return self._combine(other, -1.0)
+
+    def __radd__(self, other: int) -> "Operator":
+        """Return the operator for the ``0`` that :func:`sum` starts from."""
+        if isinstance(other, int) and other == 0:
+            return self
+        return NotImplemented
 
     def __mul__(self, scalar: float) -> "Operator":
         """

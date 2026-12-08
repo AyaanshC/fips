@@ -40,6 +40,7 @@ The result
    Hierarchical.diagnostics
    Hierarchical.chains
    Hierarchical.estimate
+   Hierarchical.mean
    Hierarchical.variances
    Hierarchical.cov
    Hierarchical.uncertainty
@@ -54,8 +55,8 @@ A grid of hyperparameters
    sweep
    Sweep
    Sweep.table
-   Sweep.estimates
-   Sweep.variances
+   Sweep.member_estimates
+   Sweep.member_variances
    Sweep.uncertainty
    Sweep.at
 

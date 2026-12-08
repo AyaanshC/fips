@@ -17,8 +17,8 @@ fluxes per area to a total mass, is the sum times a diagonal of the weights:
 ``fips.aggregate.sum(space, by="time") @ Operator(scipy.sparse.diags(w),
 space, space)``.
 
-:func:`offset_block` uses the same groups for a block of offsets in the state:
-one unknown offset per group of observations (a site's background in a month),
+:func:`~fips.bias_block` uses the same groups for a block of biases in the state:
+one unknown bias per group of observations (a site's background in a month),
 with the forward block that adds each to its observations.
 
 The groups are given by ``by``, one key or a list of keys, each of which gives
@@ -29,7 +29,10 @@ every label of a block a group label on one level:
   level binned at the frequency, labeled by the start of each bin, as pandas
   bins it (``pd.Grouper(level="obs_time", freq="1D")``);
 - a :class:`pandas.IntervalIndex` named after a level: that level binned into
-  the intervals, labeled by the left edge of each;
+  the intervals, labeled by the edge each holds: the left edge, or the
+  right edge of one closed on the right (pandas' ``interval_range`` and
+  ``cut`` close on the right unless given ``closed="left"``, which labels
+  at the start of each period need);
 - a :class:`pandas.Series` that maps the values of a level (its index, named
   after the level; an IntervalIndex maps the intervals) to group labels (its
   values), on a level named after the Series (or, unnamed, after the level it
@@ -55,7 +58,7 @@ from fips.operator import Operator
 from fips.space import Space, _listed, _sorted
 from fips.vector import Vector
 
-__all__ = ["sum", "mean", "offset_block"]
+__all__ = ["sum", "mean", "bias_block"]
 
 
 def _level(index: pd.Index, level: Hashable, block: str) -> pd.Index:
@@ -92,7 +95,9 @@ def _key_labels(
                 "An IntervalIndex in `by` must be named after the level it bins "
                 '(bins.rename("obs_time")).'
             )
-        return _mapped(index, key, pd.Index(key.left), key.name, block, dropna)
+        # each bin is named by the edge it holds, as pandas' resample labels
+        edges = key.right if key.closed == "right" else key.left
+        return _mapped(index, key, pd.Index(edges), key.name, block, dropna)
     if isinstance(key, pd.Series):
         if key.index.name is None:
             raise ValueError(
@@ -248,7 +253,7 @@ def _chosen(space: Space, blocks: "str | Sequence[str] | None") -> list[str]:
     )
     unknown = [name for name in chosen if name not in space]
     if unknown:
-        raise ValueError(
+        raise KeyError(
             f"No block named {_listed(unknown)}; the blocks are {_listed(space.names)}."
         )
     if not chosen:
@@ -268,6 +273,8 @@ def _aggregation(
 
     Raises
     ------
+    KeyError
+        If `blocks` names a block `space` does not have.
     ValueError
         If `dropna` leaves out every label.
     """
@@ -352,12 +359,13 @@ def sum(
     ------
     TypeError
         If `space` is not a Space, or a key is of another kind.
+    KeyError
+        If `blocks` names a block `space` does not have.
     ValueError
         If `by` is empty, a block summed lacks a level a key reads, a key
         cannot place a label (outside every interval, missing from a
         mapping or mapped to NaN) without `dropna`, `dropna` leaves out
-        every label, two keys label one level, or `blocks` names no block
-        of `space`.
+        every label, two keys label one level, or `blocks` names no block.
 
     See Also
     --------
@@ -435,7 +443,7 @@ def mean(
     ------
     TypeError
         If `space` is not a Space, or a key is of another kind.
-    ValueError
+    KeyError, ValueError
         As :func:`sum`.
 
     See Also
@@ -472,55 +480,56 @@ def mean(
     return _aggregation(space, by, blocks, average=True, dropna=dropna)
 
 
-def offset_block(
+def bias_block(
     obs_space: Space,
     by: Any,
-    block: str = "offset",
+    block: str = "bias",
     blocks: "str | Sequence[str] | None" = None,
 ) -> tuple[Vector, Operator]:
     """
-    Return a block of offsets for the state: one per group of observations, and the map to them.
+    Return a block of biases for the state: one per group of observations, and the map to them.
 
-    An offset is an unknown that adds to each observation of its group (the
-    background at a site in a month, a calibration bias of a network): it is
-    solved for with the state, as a block of its own, instead of being fixed
-    (the problem's ``offset``) or left in the observation covariance. Its prior
-    and its covariance are the caller's: the offsets' labels are the groups,
-    so a covariance model on their levels correlates them (an
-    ``Exponential("obs_time", "30D")`` between the months of one site).
+    A bias is an unknown that adds to each observation of its group (the
+    background at a site in a month, a calibration error of a network): it is
+    solved for with the state, as a block of its own, where the problem's
+    ``offset`` is known and fixed, and the observation covariance would leave
+    it as noise. Its prior and its covariance are the caller's: the biases'
+    labels are the groups, so a covariance model on their levels correlates
+    them (an ``Exponential("obs_time", "30D")`` between the months of one
+    site).
 
     Parameters
     ----------
     obs_space : Space
         The observations.
     by : key or list of keys
-        The groups, as :func:`sum` takes them: one offset for each group of
+        The groups, as :func:`sum` takes them: one bias for each group of
         observations that has any (``[bins, "site"]`` for one per interval and
         site, with ``bins`` an IntervalIndex named after the time level).
-    block : str, default "offset"
-        The name of the offsets' block in the state.
+    block : str, default "bias"
+        The name of the biases' block in the state.
     blocks : str or list of str, optional
-        The blocks of observations the offsets apply to, every block by
-        default; their observations share an offset when their groups have
+        The blocks of observations the biases apply to, every block by
+        default; their observations share a bias when their groups have
         the same labels. Observations of another block get none. For separate
-        offsets per block, call this once per block with another `block`
+        biases per block, call this once per block with another `block`
         name.
 
     Returns
     -------
     prior : Vector
-        Zeros on the offsets' space: one block, `block`, labeled by the
+        Zeros on the biases' space: one block, `block`, labeled by the
         groups (sorted) on the levels the keys name.
     forward : Operator
-        The forward block, from the offsets (its columns) to `obs_space` (its
-        rows): 1 where an observation has that offset, 0 elsewhere. Sparse.
+        The forward block, from the biases (its columns) to `obs_space` (its
+        rows): 1 where an observation has that bias, 0 elsewhere. Sparse.
         It is the transpose of :func:`sum`'s operator on the same groups.
 
     Raises
     ------
     TypeError
         If `obs_space` is not a Space, or a key is of another kind.
-    ValueError
+    KeyError, ValueError
         As :func:`sum`.
 
     See Also
@@ -529,7 +538,7 @@ def offset_block(
 
     Examples
     --------
-    One offset per site and month, for hourly observations at two sites:
+    One bias per site and month, for hourly observations at two sites:
 
     >>> import numpy as np
     >>> import pandas as pd
@@ -546,9 +555,9 @@ def offset_block(
     ...     closed="left",
     ...     name="obs_time",
     ... )
-    >>> prior, forward = fips.offset_block(obs.space, by=[months, "site"])
+    >>> prior, forward = fips.bias_block(obs.space, by=[months, "site"])
     >>> prior.space
-    Space(offset: 4 x ['obs_time', 'site'])
+    Space(bias: 4 x ['obs_time', 'site'])
     >>> forward.dense()
     array([[1., 0., 0., 0.],
            [1., 0., 0., 0.],
@@ -557,17 +566,17 @@ def offset_block(
            [0., 1., 0., 0.],
            [0., 0., 0., 1.]])
 
-    The offsets go in the state beside the fluxes, with a prior covariance of
+    The biases go in the state beside the fluxes, with a prior covariance of
     their own:
 
     .. code-block:: python
 
-        prior = fips.Vector.from_blocks({"flux": flux_prior, "offset": prior})
+        prior = fips.Vector.from_blocks({"flux": flux_prior, "bias": prior})
         H = fips.Operator.from_blocks(
-            {("co2", "flux"): H_flux, ("co2", "offset"): forward["co2", "offset"]}
+            {("co2", "flux"): H_flux, ("co2", "bias"): forward["co2", "bias"]}
         )
         prior_cov = fips.Covariance.block_diag(
-            flux=flux_cov, offset=fips.Independent().with_std(0.5)
+            flux=flux_cov, bias=fips.Independent().with_std(0.5)
         )
     """
     if not isinstance(obs_space, Space):

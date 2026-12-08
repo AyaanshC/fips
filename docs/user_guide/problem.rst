@@ -20,7 +20,7 @@ Spaces and vectors
 **Every number in fips has a label.** A :class:`~fips.Space` is the labels of
 a state, of the observations, or of one axis of a matrix: an ordered set of
 named **blocks**, each labeled by its own pandas index. A state can have a
-``flux`` block labeled by ``(time, lat, lon)`` and a ``bias`` block labeled by
+``field`` block labeled by ``(time, x, y)`` and a ``bias`` block labeled by
 ``site``; the observations a ``station`` block and a ``satellite`` block.
 
 A :class:`~fips.Vector` is values on a space: a prior, the observations, an
@@ -35,11 +35,11 @@ estimate. Build one from a Series (one block) or from several (one per block):
    cells = pd.Index([1, 2, 3], name="cell")
    sites = pd.Index(["north", "south"], name="site")
    prior = fips.Vector.from_blocks(
-       {"flux": pd.Series([1.0, 2.0, 0.5], index=cells), "bias": pd.Series(0.0, index=sites)},
+       {"field": pd.Series([1.0, 2.0, 0.5], index=cells), "bias": pd.Series(0.0, index=sites)},
        name="prior",
    )
    prior.to_series()
-   prior["flux"].to_series()
+   prior["field"].to_series()
 
 .. ipython:: python
    :suppress:
@@ -50,8 +50,8 @@ estimate. Build one from a Series (one block) or from several (one per block):
 The blocks together are one :class:`pandas.MultiIndex` whose first level is
 ``block`` (``prior.space.index``). A level that one block has and another
 lacks is NaN on the other's rows. :class:`~fips.Space` adds and removes those
-levels, so a block comes back labeled as it was given: ``prior["flux"]`` has
-its integer cells. ``prior.space.select("flux")`` gives a block's labels, and
+levels, so a block comes back labeled as it was given: ``prior["field"]`` has
+its integer cells. ``prior.space.select("field")`` gives a block's labels, and
 :meth:`~fips.Vector.to_xarray` a DataArray on one block's levels (a Dataset
 for several).
 
@@ -96,11 +96,11 @@ it. There are three ways to build one:
 .. ipython:: python
 
    obs_id = pd.Index(["o1", "o2", "o3"], name="obs_id")
-   obs = fips.Vector.from_series(pd.Series([2.0, 3.5, 1.0], index=obs_id), block="co2")
+   obs = fips.Vector.from_series(pd.Series([2.0, 3.5, 1.0], index=obs_id), block="obs")
    H = fips.Operator.from_blocks(
        {
-           ("co2", "flux"): pd.DataFrame(np.eye(3), index=obs_id, columns=cells),
-           ("co2", "bias"): pd.DataFrame([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]], index=obs_id, columns=sites),
+           ("obs", "field"): pd.DataFrame(np.eye(3), index=obs_id, columns=cells),
+           ("obs", "bias"): pd.DataFrame([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]], index=obs_id, columns=sites),
        },
        rows=obs.space,
        cols=prior.space,
@@ -110,7 +110,7 @@ it. There are three ways to build one:
 
 ``H @ vector`` is a vector and ``H @ other`` an operator; ``+`` and ``-`` add
 operators. Each first matches the labels the two sides meet on, in any order,
-and a label on one side only raises. ``H["co2", "flux"]`` is one block,
+and a label on one side only raises. ``H["obs", "field"]`` is one block,
 ``H.T`` the transpose, and :meth:`~fips.Operator.to_frame` the dense
 DataFrame.
 
@@ -126,7 +126,7 @@ both covariances can each be dense or sparse:
    import scipy.sparse as sp
 
    J = sp.random(3, 3, density=0.4, random_state=0, format="csr")
-   sparse_H = fips.Operator(J, obs.space, fips.Space({"flux": cells}))
+   sparse_H = fips.Operator(J, obs.space, fips.Space({"field": cells}))
    sparse_H.data
 
 A large product of a sparse matrix and a dense one (:math:`H S_0 H^T` with a
@@ -162,7 +162,7 @@ keeping its form:
 .. ipython:: python
 
    S_0 = fips.Covariance.block_diag(
-       fips.Covariance.diagonal(0.25, fips.Space({"flux": cells})),
+       fips.Covariance.diagonal(0.25, fips.Space({"field": cells})),
        fips.Covariance.diagonal(0.01, fips.Space({"bias": sites})),
    )
    S_0.variances.to_series()
@@ -177,8 +177,9 @@ on some levels:
   straight line. Latitude and longitude are measured on the Earth:
   ``metric="haversine"`` is the great-circle distance in km, and
   ``metric="chordal"`` the distance through the Earth, which a Gaussian or a
-  Matérn needs to stay positive definite. The two levels are read by position,
-  not by name, so give latitude first:
+  Matérn needs to stay positive definite. Levels named ``lat`` and ``lon`` (or
+  ``latitude`` and ``longitude``) are read by name, in either order; with other
+  names the first is latitude, and a value outside -90 to 90 there is an error:
   ``Exponential(["lat", "lon"], 10.0, metric="haversine")``.
 - :class:`~fips.Constant` is 1 everywhere; :class:`~fips.Independent` is the
   identity (1 for a label with itself, 0 otherwise).
@@ -209,7 +210,7 @@ within a site's day:
        "obs_time", "2h", within=["site", "obs_time.date"]
    ).with_std(0.5)
    obs_cov
-   obs_cov.build(fips.Space({"co2": labels})).dense().round(3)
+   obs_cov.build(fips.Space({"obs": labels})).dense().round(3)
 
 A :class:`~fips.Kronecker` model never forms the :math:`n \times n` matrix:
 its covariance holds a :class:`~fips.linalg.KroneckerOperator`. Each factor is
@@ -219,14 +220,14 @@ subset of the product, in any order:
 .. ipython:: python
 
    state = pd.MultiIndex.from_product(
-       [pd.date_range("2024-01-01", periods=4, freq="7D"), [40.5, 40.6], [-112.0, -111.9]],
-       names=["time", "lat", "lon"],
+       [pd.date_range("2024-01-01", periods=4, freq="7D"), [0.5, 1.5], [0.5, 1.5]],
+       names=["time", "x", "y"],
    )
    prior_cov = fips.Kronecker(
        fips.Exponential("time", "14D"),
-       fips.Exponential(["lat", "lon"], 10.0, metric="haversine"),
+       fips.Exponential(["x", "y"], 1.0),
    ).with_std(0.5)
-   S = prior_cov.build(fips.Space({"flux": state}))
+   S = prior_cov.build(fips.Space({"field": state}))
    [factor.shape for factor in S.data.factors]
 
 A new kind of correlation is a subclass of
@@ -294,43 +295,43 @@ means:
    rng = np.random.default_rng(0)
    hours = pd.date_range("2024-01-01", periods=48, freq="h")
    labels = pd.MultiIndex.from_product([["A", "B"], hours], names=["site", "obs_time"])
-   ch4 = fips.Vector.from_series(pd.Series(rng.normal(2.0, 0.1, 96), index=labels), block="ch4")
-   flux = fips.Vector.from_series(pd.Series(1.0, index=pd.Index(["c0", "c1", "c2"], name="cell")), block="flux")
+   readings = fips.Vector.from_series(pd.Series(rng.normal(2.0, 0.1, 96), index=labels), block="obs")
+   field = fips.Vector.from_series(pd.Series(1.0, index=pd.Index(["c0", "c1", "c2"], name="cell")), block="field")
    hourly = fips.Problem(
-       prior=flux,
+       prior=field,
        prior_cov=fips.Independent().with_std(0.5),
-       obs=ch4,
+       obs=readings,
        obs_cov=fips.Independent().with_std(0.05),
-       forward=fips.Operator(rng.uniform(0, 0.1, (96, 3)), ch4.space, flux.space),
+       forward=fips.Operator(rng.uniform(0, 0.1, (96, 3)), readings.space, field.space),
    )
    daily = hourly.aggregate(
-       fips.aggregate.mean(ch4.space, by=["site", pd.Grouper(level="obs_time", freq="1D")])
+       fips.aggregate.mean(readings.space, by=["site", pd.Grouper(level="obs_time", freq="1D")])
    )
    daily.obs.to_series()
 
-**An offset the data should decide** (a background that drifts, a calibration
-bias) is a block of the state instead. :func:`fips.offset_block` gives one
-offset per group of observations, zeros as their prior, and the forward block
-that adds each offset to its observations. Their prior covariance is any model
+**A bias**, an unknown the data should decide (a background that drifts, a
+calibration error), is a block of the state instead: an offset is known.
+:func:`fips.bias_block` gives one bias per group of observations, zeros as
+their prior, and the forward block that adds each bias to its observations. Their prior covariance is any model
 on their labels; here a site's days are correlated:
 
 .. ipython:: python
 
    days = pd.interval_range(hours[0], periods=2, freq="1D", closed="left", name="obs_time")
-   offsets, H_offsets = fips.offset_block(ch4.space, by=[days, "site"])
-   with_offsets = fips.Problem(
-       prior=fips.Vector.from_blocks({"flux": flux, "offset": offsets}),
+   biases, H_biases = fips.bias_block(readings.space, by=[days, "site"])
+   with_biases = fips.Problem(
+       prior=fips.Vector.from_blocks({"field": field, "bias": biases}),
        prior_cov=fips.Covariance.block_diag(
-           flux=fips.Independent().with_std(0.5),
-           offset=fips.Exponential("obs_time", "2D", within="site").with_std(0.1),
+           field=fips.Independent().with_std(0.5),
+           bias=fips.Exponential("obs_time", "2D", within="site").with_std(0.1),
        ),
-       obs=ch4,
+       obs=readings,
        obs_cov=fips.Independent().with_std(0.05),
        forward=fips.Operator.from_blocks(
-           {("ch4", "flux"): hourly.forward, ("ch4", "offset"): H_offsets["ch4", "offset"]}
+           {("obs", "field"): hourly.forward, ("obs", "bias"): H_biases["obs", "bias"]}
        ),
    )
-   fips.solve(with_offsets).estimate["offset"].to_series().round(3)
+   fips.solve(with_biases).estimate["bias"].to_series().round(3)
 
 **Part of the state held at its prior.** :meth:`Problem.restrict
 <fips.Problem.restrict>` solves for part of the state (leaving out elements no
@@ -340,7 +341,7 @@ the estimate back on the whole state:
 
 .. ipython:: python
 
-   small = hourly.restrict(fips.Space({"flux": pd.Index(["c0", "c1"], name="cell")}))
+   small = hourly.restrict(fips.Space({"field": pd.Index(["c0", "c1"], name="cell")}))
    fips.solve(small).estimate.combine_first(hourly.prior).to_series().round(3)
 
 **Looking at each observation before the solve.** An observation that the
@@ -358,12 +359,12 @@ deviations, and the check finds it:
 .. ipython:: python
 
    _, simulated = hourly.simulate(rng=1)
-   values = simulated.to_series("ch4")
+   values = simulated.to_series("obs")
    values.iloc[10] += 0.4
    spiked = fips.Problem(
        prior=hourly.prior,
        prior_cov=hourly.prior_cov,
-       obs=fips.Vector.from_series(values, block="ch4"),
+       obs=fips.Vector.from_series(values, block="obs"),
        obs_cov=hourly.obs_cov,
        forward=hourly.forward,
    )
@@ -400,6 +401,24 @@ takes a :class:`~fips.ForwardModel` as well as an operator
 (:doc:`nonlinear`).
 
 
+Time labels
+-----------
+
+Time bins use the clock of the labels, not a separate calendar. UTC-labeled
+observations are cut at 00:00 UTC, which is the middle of the afternoon in the
+Americas: one local afternoon becomes two daily means, and a correlation
+``within="obs_time.date"`` is cut in the middle of it. Localize the labels to
+the clock you mean before building the problem if you want local days.
+
+A pandas Grouper takes its bins and their labels from pandas. A daily grouper
+labels a bin by its start, while ``freq="ME"`` and ``freq="W"`` label by the
+end (``2024-01-31``, ``2024-02-04``); check the labels a frequency produces
+before relying on them in a ``within=`` model.
+
+Labels must also agree on time zone to match: a time-zone-aware label never
+equals a naive one when a covariance space is matched to a state. Use one
+convention for all the blocks of a problem.
+
 .. _flux-inversion:
 
 Example: a flux inversion
@@ -429,24 +448,10 @@ have a ``concentration`` block (any names will do), solved like any other:
    problem.predict(problem.prior)  # H x₀ + c
    post.summary()  # DOFS, chi-squared, R², RMSE, ... as one row
 
-For a STILT Jacobian, `PYSTILT <https://jmineau.github.io/PYSTILT>`_ sums the
-footprints onto your grid and time bins, as a sparse matrix with its row and
-column labels. It has columns only for the cells a footprint touched, while a
-problem needs the forward operator on exactly the prior's labels.
-:meth:`Operator.from_blocks <fips.Operator.from_blocks>` places it on the
-whole state by its labels, and keeps it sparse:
-
-.. code-block:: python
-
-   import stilt
-
-   project = stilt.Project("my_project")
-   J = project.jacobian(project.simulations, grid, time_bins)
-   jacobian = fips.Operator.from_blocks(
-       {("concentration", "flux"): (J.data, J.receptors.rename("receptor"), J.columns)},
-       rows=obs.space,
-       cols=prior.space,
-   )
-
-Label the observations and the prior to match the Jacobian's rows (receptor
-ids) and columns (``(time, lon, lat)``).
+A transport model's Jacobian often has columns only for the cells its
+footprints touched, while a problem needs the forward operator on exactly the
+prior's labels. :meth:`Operator.from_blocks <fips.Operator.from_blocks>`
+places it on the whole state by its labels, and keeps it sparse. For a STILT
+Jacobian, PYSTILT's guide `Many footprints: the Jacobian
+<https://jmineau.github.io/PYSTILT/stable/guides/aggregation.html#many-footprints-the-jacobian>`_
+says how to build it and how its rows and columns are labeled.

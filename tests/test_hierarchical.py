@@ -40,11 +40,12 @@ from scipy import stats
 from scipy.integrate import trapezoid
 
 import fips
-import fips.hyperparameters
+import fips._hierarchical
 from fips._draws import _diagnostics
+from fips._hierarchical import _Scales
 from fips.distributions import HalfNormal, LogNormal, Uniform
-from fips.hyperparameters import _Scales
-from fips.methods import analytic
+from fips.methods import _shared
+from tests.helpers import correlated_problem
 
 
 def every_draw(result, **kwargs):
@@ -164,7 +165,7 @@ def test_the_setting_and_the_state_match_quadrature(path, exact):
 def test_a_chain_with_no_accept_reject_step_fails_quadrature(exact, monkeypatch):
     """The wrong variant: every proposal accepted (where the posterior has a density), a random walk, not the posterior."""
     monkeypatch.setattr(
-        fips.hyperparameters, "_accept", lambda log_ratio, rng: math.isfinite(log_ratio)
+        fips._hierarchical, "_accept", lambda log_ratio, rng: math.isfinite(log_ratio)
     )
     problem = build_tiny({"std": 1.0})
     result = fips.hierarchical(problem, {"prior_scale": PRIOR_STD}, draws=4000, seed=1)
@@ -193,23 +194,6 @@ def test_the_state_drawn_at_the_mode_fails_the_law_of_total_variance(exact):
 # -- the fast path ------------------------------------------------------------
 
 
-def _problem(n, m, seed=3):
-    """A problem with a correlated prior and mismatch, in the whitened (n >= m) or the information form."""
-    rng = np.random.default_rng(seed)
-    state = fips.Space({"flux": pd.RangeIndex(n, name="cell")})
-    observed = fips.Space({"ch4": pd.RangeIndex(m, name="obs")})
-    Hm = rng.uniform(0, 1, (m, n)) * (rng.uniform(size=(m, n)) < 0.4)
-    x0 = rng.normal(size=n)
-    z = Hm @ x0 + 2.0 * rng.normal(size=m)
-    return fips.Problem(
-        fips.Vector(x0, state),
-        fips.Exponential("cell", 3.0).with_std(1.0),
-        fips.Vector(z, observed),
-        fips.Independent().with_std(0.5) + fips.Exponential("obs", 2.0).with_std(0.2),
-        fips.Operator(Hm, observed, state),
-    )
-
-
 @pytest.mark.parametrize(("n", "m"), [(12, 20), (20, 12)])
 @pytest.mark.parametrize(
     "values",
@@ -221,27 +205,68 @@ def _problem(n, m, seed=3):
     ],
 )
 def test_the_fast_evidence_is_the_scaled_problems(n, m, values):
-    problem = _problem(n, m)
+    problem = correlated_problem(n, m)
     target = _Scales(problem)
-    expected_form = analytic.Information if n < m else analytic.Whitened
+    expected_form = _shared.Information if n < m else _shared.Whitened
     assert isinstance(target.factors, expected_form)
     log_evidence, _ = target.evaluate(values)
     scaled = target.posterior(values)
     assert log_evidence == pytest.approx(scaled.log_evidence, rel=1e-10)
     s = values.get("prior_scale", 1.0)
-    c = values.get("obs_scale", 1.0) ** 2 / values.get("gamma", 1.0)
+    o = values.get("obs_scale", 1.0)
     np.testing.assert_allclose(
         scaled.problem.prior_cov.dense(), s * s * problem.prior_cov.dense(), rtol=1e-14
     )
     np.testing.assert_allclose(
-        scaled.problem.obs_cov.dense(), c * problem.obs_cov.dense(), rtol=1e-14
+        scaled.problem.obs_cov.dense(), o * o * problem.obs_cov.dense(), rtol=1e-14
+    )
+    assert scaled.options.gamma == values.get("gamma", 1.0)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [{"gamma": 4.0}, {"prior_scale": 0.7, "gamma": 3.0}, {"obs_scale": 2.0}],
+)
+def test_at_gives_the_posterior_a_sweep_gives(values):
+    """`Hierarchical.at` keeps gamma as gamma: its options, misfits and `with_gamma` are `Sweep.at`'s."""
+    problem = correlated_problem(6, 9)
+    run = fips.hierarchical(
+        problem,
+        {name: LogNormal(0.0, 1.0) for name in values},
+        draws=300,
+        burn_in=100,
+        seed=4,
+    )
+    grid = fips.sweep(problem, {name: [value] for name, value in values.items()})
+    label = tuple(values.values()) if len(values) > 1 else next(iter(values.values()))
+    at, member = run.at(values), grid.at(label)
+    assert at.options.gamma == member.options.gamma
+    assert at.summary()["gamma"].tolist() == member.summary()["gamma"].tolist()
+    for name in ["data_misfit", "state_misfit", "chi2", "log_evidence"]:
+        assert getattr(at, name) == pytest.approx(getattr(member, name), rel=1e-10)
+    np.testing.assert_allclose(at.estimate.values, member.estimate.values, rtol=1e-10)
+    assert at.with_gamma(2.0).data_misfit == pytest.approx(
+        member.with_gamma(2.0).data_misfit, rel=1e-10
+    )
+
+
+def test_at_gamma_is_solves_gamma():
+    problem = correlated_problem(6, 9)
+    run = fips.hierarchical(
+        problem, {"gamma": LogNormal(0.0, 1.0)}, draws=300, burn_in=100, seed=4
+    )
+    at, solved = run.at({"gamma": 4.0}), fips.solve(problem, gamma=4.0)
+    assert at.options.gamma == solved.options.gamma == 4.0
+    assert at.data_misfit == pytest.approx(solved.data_misfit, rel=1e-10)
+    assert at.with_gamma(2.0).data_misfit == pytest.approx(
+        solved.with_gamma(2.0).data_misfit, rel=1e-10
     )
 
 
 @pytest.mark.parametrize(("n", "m"), [(12, 20), (20, 12)])
 def test_the_fast_path_gives_the_general_paths_chain_and_draws(n, m):
     """The same seed: the same hyperparameters and the same draws of the state, to the optimizer's tolerance."""
-    problem = _problem(n, m)
+    problem = correlated_problem(n, m)
 
     def build(s):
         return fips.solve(
@@ -392,7 +417,18 @@ def test_the_results_labels_and_aggregates(result):
     assert result.cov(total).dense()[0, 0] == pytest.approx(totals.values.var(ddof=1))
     np.testing.assert_allclose(result.cov().dense(), np.cov(every_draw(result).values))
     table = result.uncertainty(total, level=0.9)
-    assert list(table.columns) == ["estimate", "posterior_std", "lower", "upper"]
+    assert list(table.columns) == [
+        "estimate",
+        "mean",
+        "posterior_std",
+        "lower",
+        "upper",
+    ]
+    pd.testing.assert_series_equal(table["mean"], table["estimate"], check_names=False)
+    np.testing.assert_allclose(table["mean"], totals.values.mean(axis=1), rtol=1e-12)
+    np.testing.assert_array_equal(result.mean.values, result.estimate.values)
+    assert result.mean.space == result.estimate.space
+    assert list(result.uncertainty().columns)[:2] == ["estimate", "mean"]
     assert table["lower"].iloc[0] == pytest.approx(np.quantile(totals.values, 0.05))
     assert result.estimate.space == PRIOR.space
     assert "Hierarchical(hyperparameters=['std']" in repr(result)
@@ -490,15 +526,13 @@ TOTAL = fips.aggregate.sum(
 )
 
 
-def test_the_chains_start_apart_and_tune_their_own_proposals():
-    """Four chains from spread starts, each with its own scale; one chain starts at the mode, alone."""
+def test_the_chains_start_apart():
+    """Four chains from spread starts; one chain alone has no R-hat."""
     result = fips.hierarchical(build_tiny, {"std": PRIOR_STD}, draws=400, burn_in=0)
     first = result.hyperparameters.xs(0, level="draw")["std"]
     assert first.index.tolist() == [0, 1, 2, 3]
     assert first.nunique() == 4
     assert result._lengths == (100, 100, 100, 100)
-    tuned = fips.hierarchical(build_tiny, {"std": PRIOR_STD}, draws=400, burn_in=100)
-    assert len(set(tuned._proposal_scales)) == 4
     one = fips.hierarchical(
         build_tiny, {"std": PRIOR_STD}, draws=400, burn_in=100, chains=1
     )
@@ -522,6 +556,7 @@ def test_the_checks_are_the_draws_by_chain(result):
         "ess_bulk",
         "ess_tail",
         "r_hat",
+        "split_r_hat",
     ]
     lengths = (100, 100, 100, 100)
     expected = _diagnostics(result.hyperparameters.values.T, lengths)
@@ -546,16 +581,16 @@ def test_chains_that_have_not_forgotten_their_starts_warn(caplog, monkeypatch):
     """
     Starts twenty times wider than Laplace's approximation and no burn-in: the chains disagree on the hyperparameter, the run warns naming it, and reading the total warns too; the same run with the default spread and a burn-in does not.
     """
-    with caplog.at_level("WARNING", logger="fips.hyperparameters"):
+    with caplog.at_level("WARNING", logger="fips._hierarchical"):
         right = fips.hierarchical(build_tiny, {"std": PRIOR_STD}, draws=2000)
         right.cov(TOTAL)
         right.uncertainty(TOTAL)
     assert "disagree" not in caplog.text
     assert float(right.hyperparameter_diagnostics["r_hat"].iloc[0]) < 1.05
-    monkeypatch.setattr(fips.hyperparameters, "_SPREAD", 20.0)
+    monkeypatch.setattr(fips._hierarchical, "_SPREAD", 20.0)
     caplog.clear()
     with (
-        caplog.at_level("WARNING", logger="fips.hyperparameters"),
+        caplog.at_level("WARNING", logger="fips._hierarchical"),
         pytest.warns(fips.FipsWarning, match="hyperparameters' 4 chains disagree"),
     ):
         wrong = fips.hierarchical(build_tiny, {"std": PRIOR_STD}, draws=200, burn_in=0)
@@ -569,7 +604,7 @@ def test_an_interval_from_too_few_draws_in_its_tails_warns(caplog):
     """Forty draws in four chains: an interval's ends are read from fewer than 100 effective draws in the tails for each chain."""
     few = fips.hierarchical(build_tiny, {"std": PRIOR_STD}, draws=40, burn_in=100)
     with (
-        caplog.at_level("WARNING", logger="fips.hyperparameters"),
+        caplog.at_level("WARNING", logger="fips._hierarchical"),
         pytest.warns(fips.FipsWarning, match="effective draws in their tails"),
     ):
         few.uncertainty(TOTAL)

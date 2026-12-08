@@ -62,7 +62,6 @@ import pytest
 from scipy.linalg import cholesky
 from scipy.optimize import least_squares
 from scipy.special import ndtri
-from scipy.stats import chi2 as chi2_distribution
 
 import fips
 from fips import Covariance, ForwardModel, Operator, Problem, Space, Vector
@@ -75,32 +74,14 @@ from fips._draws import (
 )
 from fips.linalg import DiagonalOperator, KroneckerOperator
 from fips.methods import gauss_newton
-from fips.methods.analytic import Information, Whitened
+from fips.methods._shared import Information, Whitened
 from fips.methods.gauss_newton import GaussNewton, GaussNewtonOptions
 from fips.problem import Problem as _Problem
+from tests.helpers import LinearModel, cycled, rank_summary, two_cells
 
 # ---------------------------------------------------------------------------
 # Models, at the top level of the module so that they pickle
 # ---------------------------------------------------------------------------
-
-
-def cycled(index: pd.Index) -> pd.Index:
-    """`index` with its last label moved to the front."""
-    return index[np.roll(np.arange(len(index)), 1)]
-
-
-class LinearModel(ForwardModel):
-    """A linear map written as a model: ``F(x) = H x``, the Jacobian ``H``."""
-
-    def __init__(self, H: Operator):
-        super().__init__(H.rows, H.cols)
-        self.H = H
-
-    def __call__(self, x):
-        return self.H @ x
-
-    def jacobian(self, x):
-        return self.H
 
 
 class ExpModel(ForwardModel):
@@ -112,12 +93,14 @@ class ExpModel(ForwardModel):
         self.sign = sign
         self.scale = scale
 
+    # Dense arrays, not ``H @ diag``: the calibration tests call these millions of
+    # times, and the products of labeled operators took half of their time.
     def __call__(self, x):
-        return self.H @ np.exp(x)
+        return Vector(self.H.dense() @ np.exp(x.align(self.cols).values), self.rows)
 
     def jacobian(self, x):
-        factor = self.sign * self.scale * np.exp(x.values)
-        return self.H @ Operator(DiagonalOperator(factor), x.space, x.space)
+        factor = self.sign * self.scale * np.exp(x.align(self.cols).values)
+        return Operator(self.H.dense() * factor, self.rows, self.cols)
 
 
 class SumModel(ForwardModel):
@@ -350,7 +333,7 @@ def test_an_operator_forward_gives_the_analytic_solution_itself(n, m):
     np.testing.assert_array_equal(post.estimate.values, analytic.estimate.values)
     np.testing.assert_array_equal(post.variances.values, analytic.variances.values)
     assert post.chi2 == analytic.chi2
-    with pytest.raises(TypeError, match="iterations"):
+    with pytest.raises(TypeError, match="steps of an iterated solve"):
         _ = post.iterations
 
 
@@ -648,11 +631,12 @@ def test_a_step_that_overshoots_is_halved_and_the_cost_falls(caplog):
     assert_mode(post, arrays)
 
 
-def test_a_slow_solve_warns_that_it_stopped_short_of_the_mode(caplog):
-    """Steps that fall by a constant factor near 1 leave more to go than the last step: the estimate is further from the mode than the rule meant, and the solve says so."""
+@pytest.mark.parametrize("method", ["gauss_newton", "variational"])
+def test_a_slow_solve_warns_that_it_stopped_short_of_the_mode(caplog, method):
+    """Steps that fall by a constant factor near 1 leave more to go than the last step: the estimate is further from the mode than the rule meant, and the solve says so (``"variational"``'s Gauss-Newton steps too)."""
     arrays = strongly_nonlinear(4)
     with caplog.at_level("WARNING", logger="fips.methods.gauss_newton"):
-        post = fips.solve(arrays.problem(), "gauss_newton")
+        post = fips.solve(arrays.problem(), method)
     assert "converged slowly" in caplog.text and "Lower tol" in caplog.text
     with pytest.raises(AssertionError):
         assert_mode(post, arrays, atol=1e-3)
@@ -861,8 +845,10 @@ def test_the_posterior_refuses_what_its_method_cannot_give():
     """No other gamma without a solve, no closed-form recovery, no data worth; the mean is the draws'."""
     problem = Arrays.random(14, 4, 6).problem()
     post = fips.solve(problem, "gauss_newton")
-    np.testing.assert_array_equal(post.mean.values, post._solution.kept().mean(axis=1))
-    with pytest.raises(TypeError, match="with_gamma"):
+    # in the draws' own row order, so the sums match the mean's to the last bit
+    kept = np.ascontiguousarray(post.chains())
+    np.testing.assert_array_equal(post.mean.values, kept.mean(axis=1))
+    with pytest.raises(TypeError, match="another gamma"):
         post.with_gamma(2.0)
     with pytest.raises(TypeError, match="trials"):
         post.recovery()
@@ -1057,7 +1043,7 @@ def test_one_cell_draws_are_the_posterior(kind):
     """
     post = check_one_cell(kind, chains=16, draws=1000)
     # and the kept draws are the variances' and the covariance's
-    kept = post._solution.kept()
+    kept = post.chains().to_numpy()
     np.testing.assert_allclose(
         post.variances.values, kept.var(axis=1, ddof=1), rtol=1e-12
     )
@@ -1081,27 +1067,6 @@ def check_one_cell(kind: str, chains: int, draws: int) -> fips.Posterior:
     estimate, error = chain_estimates(post, statistic, chains=chains, draws=draws)
     assert_within(estimate, error, [mean, variance, q05, q95])
     return post
-
-
-def two_cells(noise: float = 0.05) -> Problem:
-    """
-    The user guide's two cells: their total observed as 2 with error `noise`, each with a lognormal prior of mean 1 and log standard deviation 1.
-
-    The states that give the total lie on a curve, ``exp(u_a) + exp(u_b) =
-    2``, and the Gaussian at the mode along its tangent: its draws give a total
-    of 2.6 +- 0.9, the posterior 2.00 +- 0.05.
-    """
-    state = Space({"flux": pd.Index(["a", "b"], name="cell")})
-    obs = Space({"conc": pd.RangeIndex(1, name="obs_id")})
-    model = fips.LogNormalForward(Operator(np.ones((1, 2)), obs, state), 1.0)
-    mu, sigma = model.prior_for(1.0, np.sqrt(np.e - 1.0))
-    return Problem(
-        prior=mu,
-        prior_cov=Covariance(np.diag(sigma.values**2), state),
-        obs=Vector([2.0], obs),
-        obs_cov=Covariance(np.array([[noise**2]]), obs),
-        forward=model,
-    )
 
 
 def two_cell_moments(problem: Problem) -> np.ndarray:
@@ -1402,18 +1367,12 @@ def _calibration(trials: int, draws: int, seed: int) -> tuple[np.ndarray, float]
     ranks = np.empty((trials, n + 2))
     for k in range(trials):
         truth, z = problem.simulate(rng=rng)
-        kept = post.with_data(z)._solution.kept()
+        kept = post.with_data(z).chains().to_numpy()
         flux, true = np.exp(kept), np.exp(truth.values)
         quantities = np.vstack([kept, flux.sum(axis=0), flux[0] - flux[1]])
         values = np.concatenate([truth.values, [true.sum(), true[0] - true[1]]])
         ranks[k] = (quantities < values[:, None]).mean(axis=1)
-    counts = np.stack([np.histogram(r, bins=10, range=(0.0, 1.0))[0] for r in ranks.T])
-    expected = trials / 10
-    p_values = chi2_distribution.sf(
-        ((counts - expected) ** 2 / expected).sum(axis=1), 9
-    )
-    coverage = float(np.mean((ranks > 0.05) & (ranks < 0.95)))
-    return p_values, coverage
+    return rank_summary(ranks)
 
 
 def test_draws_are_calibrated_in_their_own_world():
@@ -1430,7 +1389,7 @@ def test_draws_are_calibrated_in_their_own_world():
 
 @pytest.mark.slow
 def test_draws_are_calibrated_in_their_own_world_many_trials():
-    """The calibration test with six times the trials and five times the draws."""
+    """The calibration test with 600 trials of 1000 draws."""
     p_values, coverage = _calibration(trials=600, draws=1000, seed=1)
     assert p_values.min() > 1e-4, p_values
     assert abs(coverage - 0.9) < 0.02, coverage
@@ -1561,14 +1520,14 @@ def test_with_data_draws_the_posterior_of_the_new_data():
     )
     again = post.with_data(Vector(other.z, problem.obs.space))
     fresh = fips.solve(other.problem(), "gauss_newton", draws=1000, burn_in=100)
-    a, b = again._solution.kept(), fresh._solution.kept()
+    a, b = again.chains().to_numpy(), fresh.chains().to_numpy()
     # each chain's errors, with its own autocorrelation time
     tau_a, tau_b = (_autocorrelation_times(d) for d in (a, b))
     se = np.sqrt((a.var(axis=1) * tau_a + b.var(axis=1) * tau_b) / 1000)
     assert np.all(np.abs(a.mean(axis=1) - b.mean(axis=1)) < 4.5 * se)
     se_log = np.sqrt(2 * (tau_a + tau_b) / 1000)
     assert np.all(np.abs(np.log(a.var(axis=1) / b.var(axis=1))) < 4.5 * se_log)
-    assert not np.array_equal(a.mean(axis=1), post._solution.kept().mean(axis=1))
+    assert not np.array_equal(a.mean(axis=1), post.chains().to_numpy().mean(axis=1))
 
 
 # ---------------------------------------------------------------------------
@@ -1812,8 +1771,8 @@ def test_the_chains_disagree_on_a_closely_pinned_curve_and_the_solve_warns(
     assert len(post._solution._tunings()) == 4
 
 
-def test_one_chain_starts_from_the_mode_and_is_not_checked(caplog):
-    """With ``chains=1`` the chain starts at the mode (the sampler of 0.2.0b2) and the solve cannot check it against another: no warning that chains disagree, whatever the draws."""
+def test_one_chain_starts_as_any_chain_and_is_not_checked(caplog):
+    """With ``chains=1`` the chain starts, as each of several does, from a draw of the Gaussian at the mode on its own child of the seed, and the solve cannot check it against another: no warning that chains disagree, whatever the draws."""
     with caplog.at_level("WARNING", logger="fips.methods.gauss_newton"):
         post = fips.solve(two_cells(), "gauss_newton", draws=400, burn_in=100, chains=1)
         post.variances  # noqa: B018
@@ -1821,7 +1780,8 @@ def test_one_chain_starts_from_the_mode_and_is_not_checked(caplog):
     (tuning,) = post._solution._tunings()
     sampler = post._solution._sampler()
     (child,) = np.random.SeedSequence(0).spawn(1)
-    again = sampler.tune(100, np.random.default_rng(child), None)
+    rng = np.random.default_rng(child)
+    again = sampler.tune(100, rng, sampler.start(rng))
     np.testing.assert_array_equal(again.point.x, tuning.point.x)
 
 
@@ -1833,7 +1793,7 @@ def test_the_chains_start_apart_and_share_the_draws():
     starts = np.array([t.point.x for t in tunings])
     assert len({tuple(x) for x in starts}) == 4
     assert gauss_newton._split(10, 4) == (3, 3, 2, 2)
-    assert post._solution.kept().shape == (4, 10)
+    assert post.chains().to_numpy().shape == (4, 10)
     assert post.sample(2, rng=0).to_numpy().shape == (4, 2)
 
 
@@ -1951,7 +1911,7 @@ def test_starts_at_one_mode_change_nothing(caplog):
     assert "ended at one mode" in caplog.text
     assert "modes" not in caplog.text.replace("one mode", "")
     np.testing.assert_array_equal(four.estimate.values, one.estimate.values)
-    np.testing.assert_array_equal(four._solution.kept(), one._solution.kept())
+    np.testing.assert_array_equal(four.chains().to_numpy(), one.chains().to_numpy())
 
 
 def test_a_loose_tol_does_not_split_one_mode(caplog):

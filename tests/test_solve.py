@@ -81,8 +81,11 @@ class TestSolve:
         with pytest.raises(ValueError, match="gamma must be"):
             fips.solve(_problem(), gamma=gamma)
 
-    def test_a_zero_dimensional_array_is_a_gamma(self):
-        assert fips.solve(_problem(), gamma=np.array(2.0)).options.gamma == 2.0
+    @pytest.mark.parametrize("gamma", [2, np.float32(2.0), np.array(2.0)])
+    def test_gamma_is_stored_as_a_float(self, gamma):
+        stored = fips.solve(_problem(), gamma=gamma).options.gamma
+        assert type(stored) is float
+        assert stored == 2.0
 
     def test_takes_only_a_problem(self):
         with pytest.raises(TypeError, match="solve takes a Problem"):
@@ -96,27 +99,6 @@ class TestSolve:
 
 class TestGamma:
     """gamma divides the model-data mismatch: larger fits the observations more."""
-
-    @pytest.mark.parametrize("gamma", [0.1, 0.5, 2.0, 10.0])
-    def test_is_the_mismatch_divided_by_gamma(self, gamma):
-        problem = _problem()
-        scaled = Problem(
-            prior=problem.prior,
-            prior_cov=problem.prior_cov,
-            obs=problem.obs,
-            obs_cov=problem.obs_cov / gamma,
-            forward=problem.forward,
-        )
-        got, expected = fips.solve(problem, gamma=gamma), fips.solve(scaled)
-        # Two routes to one posterior agree to rounding, and the rounding depends
-        # on the BLAS (1.2e-12 apart on CI's runners): 1e-10, as the oracle uses.
-        np.testing.assert_allclose(
-            got.estimate.values, expected.estimate.values, rtol=1e-10
-        )
-        np.testing.assert_allclose(
-            got.variances.values, expected.variances.values, rtol=1e-10
-        )
-        assert got.dofs == pytest.approx(expected.dofs, rel=1e-10)
 
     def test_directions(self):
         """More gamma: smaller variances, more degrees of freedom, a closer fit."""

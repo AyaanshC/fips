@@ -1,7 +1,7 @@
 r"""
 The posterior of a solved inverse problem.
 
-:func:`fips.solve` returns a :class:`Posterior`: the problem, the options of
+:func:`fips.solve` returns a :class:`~fips.Posterior`: the problem, the options of
 the method, and what the method kept from its solve (a :class:`Solution`).
 The posterior labels the answer; the method keeps its own machinery. It asks
 the solution for unlabeled arrays (the estimate, the variances, the
@@ -9,9 +9,9 @@ covariance of aggregates, the gain, DOFS and its share per state element, the
 information content, chi-squared and its two misfits), puts the problem's labels on them and keeps
 each one once computed. Everything else it gives is
 written from those and the problem, so it holds for every method that gives
-them; a member a method cannot give raises :class:`UnavailableError`. The
+them; a member a method cannot give raises :class:`~fips.UnavailableError`. The
 analytic method's solution is the factorization of its whitened system, or of
-its information system when that is smaller (:mod:`fips.methods.analytic`).
+its information system when that is smaller (``fips.methods._shared``).
 
 The :class:`~fips.Problem` is the question and the posterior the answer: the
 posterior holds what depends on the solve or on the ``m x m`` matrix it
@@ -30,14 +30,14 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from numpy.linalg import LinAlgError
-from scipy.linalg import inv, solve
+from scipy.linalg import solve
 from scipy.special import chdtrc, ndtr, ndtri  # chi-squared sf, normal CDF, inverse
 
 from fips._draws import _diagnostics, _equal_chains, _warn_if_tails_thin
-from fips._errors import _quietly, warn
+from fips._errors import UnavailableError, _is_count, _quietly, warn
 from fips.covariance import Covariance, CovarianceModel
 from fips.linalg import LinearOperator
-from fips.linalg.forms import _adopt, _solve_psd
+from fips.linalg.forms import _adopt, _read_only, _solve_psd
 from fips.operator import Operator
 from fips.problem import Problem, _covariance, _vector
 from fips.space import Space
@@ -48,47 +48,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-
-class UnavailableError(AttributeError, TypeError):
-    """
-    Raised when a posterior is asked for a member the method that solved it cannot give.
-
-    A :class:`Posterior` has every member for every method except those that
-    need more of the method than a :class:`Solution` gives (its docstring
-    lists them, and which method has which): :attr:`~Posterior.mean` of a
-    method whose estimate is a mode it keeps no draws of,
-    :attr:`~Posterior.at_bound` of one with
-    no bounds, :attr:`~Posterior.log_evidence` of one whose posterior is not
-    the Gaussian at its estimate, and so on. It is an :class:`AttributeError`,
-    so ``hasattr(post, "at_bound")`` is False and generic code can ask a
-    posterior what it gives, and a :class:`TypeError`, so code that catches
-    a TypeError catches it too.
-
-    See Also
-    --------
-    Posterior : The members, and which method gives which.
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> import pandas as pd
-    >>> import fips
-    >>> state = fips.Space({"flux": pd.Index(["a", "b"], name="cell")})
-    >>> observed = fips.Space({"co2": pd.RangeIndex(1, name="obs_id")})
-    >>> problem = fips.Problem(
-    ...     prior=fips.Vector([0.5, 0.5], state),
-    ...     prior_cov=fips.Independent().with_std(0.5),
-    ...     obs=fips.Vector([-0.4], observed),
-    ...     obs_cov=fips.Independent().with_std(0.1),
-    ...     forward=fips.Operator(np.ones((1, 2)), observed, state),
-    ... )
-    >>> analytic = fips.solve(problem)
-    >>> bounded = fips.solve(problem, "bounded", lower=0.0)
-    >>> hasattr(analytic, "at_bound"), hasattr(bounded, "at_bound")
-    (False, True)
-    >>> hasattr(bounded, "log_evidence")  # no exact evidence with bounds
-    False
-    """
+_SAMPLED = (
+    'Only a sampled posterior has it: solve with "bounded" and a finite bound, '
+    'or with "gauss_newton" and a forward model.'
+)
+_LINEAR = 'a problem with a linear operator, solved by the default method, "analytic"'
 
 
 class Solution(Protocol):
@@ -285,6 +249,32 @@ class Solution(Protocol):
         ...
 
 
+class _Pickled:
+    """
+    A method's solution pickles its fields alone, and loads with its arrays read-only again.
+
+    A solution is a frozen dataclass that keeps what it makes when first asked
+    (draws, a sampler, a factorization) beside its fields in ``__dict__``.
+    Those are left out of a pickle or a copy and made again when next needed,
+    the same from the seed, so a new cache needs no list of names. A field
+    that is itself a cache resets it in its class's ``__getstate__``.
+    """
+
+    __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[Any]]]
+    """Set by ``@dataclass`` on each solution class."""
+
+    def __getstate__(self) -> dict:
+        """Return the fields for a pickle or a copy, without what is kept beside them."""
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
+
+    def __setstate__(self, state: dict) -> None:
+        """Restore from a pickle or a copy, the arrays read-only again."""
+        self.__dict__.update(state)
+        for value in state.values():
+            if isinstance(value, np.ndarray):
+                _read_only(value)
+
+
 class Options(Protocol):
     """
     What a :class:`Posterior` reads from the options of a method.
@@ -444,6 +434,34 @@ def _largest_variance(
     return np.asarray(absolute.T @ sigma) ** 2
 
 
+def _aggregation(W: Operator, space: Space) -> LinearOperator:
+    """
+    Return an aggregation's matrix with its columns in the order of the state's `space`.
+
+    Raises
+    ------
+    TypeError
+        If `W` is not an Operator.
+    ValueError
+        If its columns do not have exactly the state's labels.
+    """
+    if not isinstance(W, Operator):
+        raise TypeError(
+            f"An aggregation is an Operator, not {type(W).__name__}: build one "
+            "with Operator.from_frame or Operator.from_blocks."
+        )
+    return W._on(W.rows, space, "the aggregation", ("its rows", "the state"))
+
+
+def _aggregated(
+    draws: np.ndarray, space: Space, W: Operator | None
+) -> tuple[np.ndarray, Space]:
+    """Return `draws` of the state on `space` (one column each) and their space, or with `W` the draws of :math:`W x` and its rows."""
+    if W is None:
+        return draws, space
+    return np.asarray(_aggregation(W, space) @ draws, dtype=float), W.rows
+
+
 def _checked_level(level: float) -> float:
     """
     Return `level`, the probability of an interval, as a float.
@@ -577,100 +595,14 @@ class Posterior:
     (:attr:`innovation_cov`); what needs neither is on the
     :class:`~fips.Problem` (:meth:`~fips.Problem.predict`).
 
-    **A posterior's members belong to the kind of answer, not the method.**
-    There are three kinds: a *Gaussian* posterior (``estimate`` is its mean
-    and the covariance is known), a *sampled* one (``estimate`` is the mode,
-    and the mean, the spread and the intervals are those of draws) and a
-    *low-rank* one (the covariance is kept as ``rank`` directions). A member
-    its kind cannot give raises :class:`~fips.UnavailableError` (for a
-    property, ``hasattr`` is then False):
-
-    .. list-table::
-       :header-rows: 1
-       :stub-columns: 1
-       :widths: 16 28 28 28
-
-       * - Member
-         - Gaussian
-         - Sampled
-         - Low-rank
-       * - Methods
-         - ``"analytic"``; ``"ensemble"``; ``"variational"`` on a linear problem
-           with ``rank`` at the problem's rank
-         - ``"bounded"`` with a finite bound; ``"gauss_newton"`` with a forward
-           model
-         - ``"variational"`` with ``rank`` below the problem's rank, or with a
-           forward model (the Gaussian at the mode)
-       * - ``estimate``
-         - the mean
-         - the mode
-         - the mean (linear problem), the mode (forward model)
-       * - ``variances``, ``cov``
-         - exact (an ensemble's: those of its members)
-         - those of the kept draws (a Monte Carlo estimate)
-         - the prior's less ``rank`` pairs: too large below the problem's rank
-       * - ``mean``
-         - yes
-         - the kept draws' mean
-         - yes (linear problem); raises (forward model)
-       * - ``lower``, ``upper`` (``uncertainty``, ``trials``)
-         - the estimate plus or minus ``z`` standard deviations
-         - the kept draws' quantiles
-         - the estimate plus or minus ``z`` standard deviations
-       * - ``prior_std``, ``reduction`` (``uncertainty``),
-           ``uncertainty_reduction``
-         - against :math:`S_0`; ``"ensemble"``: against its prior members
-         - ``"bounded"``: against draws of the prior with the bounds;
-           ``"gauss_newton"``: against :math:`S_0`
-         - against :math:`S_0`
-       * - ``with_gamma``
-         - yes
-         - ``"bounded"``: yes; ``"gauss_newton"``: raises (its linearization
-           depends on gamma)
-         - yes (linear problem); raises (forward model)
-       * - ``log_evidence``
-         - yes; ``"ensemble"``: raises
-         - ``"gauss_newton"``: Laplace's; ``"bounded"``: raises
-         - yes (Laplace's with a forward model) unless ``rank`` left out pairs
-           that still hold information
-       * - ``recovery``, ``data_worth``, ``candidate_worth``
-         - ``"analytic"`` only: they need an estimate linear in the observations
-         - raises
-         - raises
-       * - ``chains``, ``diagnostics``, ``to_inference_data``
-         - raises
-         - the kept draws; ``sample_stats``: ``"gauss_newton"`` only
-         - raises
-       * - ``at_bound``
-         - raises
-         - ``"bounded"`` with a finite bound
-         - raises
-       * - ``iterations``
-         - ``"variational"`` only
-         - ``"gauss_newton"`` only
-         - yes
-       * - ``eigenvalues``
-         - ``"variational"`` only
-         - raises
-         - yes
-
-    ``"bounded"`` with no finite bound and ``"gauss_newton"`` with a linear
-    operator return the analytic solution itself, so they are Gaussian. Every
-    posterior has ``estimate``, ``variances``, ``cov``, :meth:`uncertainty`,
-    :meth:`sample`, :meth:`with_data`, :meth:`trials`, :attr:`kalman_gain`,
-    :meth:`chi2_tests` and :meth:`summary`; what needs the forward model as an
-    operator (the averaging kernel, :attr:`innovation_cov`,
-    :attr:`dofs_per_element`, :meth:`leverage`) raises for the ensemble with a
-    model, and ``"gauss_newton"`` reads the Jacobian of its last step for
-    them.
-    An ensemble's :meth:`sample` returns its updated members, at most as many
-    as it has; a ``"gauss_newton"`` posterior's :attr:`problem` is the problem
-    with the model, as solved. Each method's options are its own class
-    (:class:`~fips.methods.analytic.AnalyticOptions`,
-    :class:`~fips.methods.bounded.BoundedOptions`,
-    :class:`~fips.methods.gauss_newton.GaussNewtonOptions`,
-    :class:`~fips.methods.ensemble.EnsembleOptions`,
-    :class:`~fips.methods.variational.VariationalOptions`).
+    **A posterior's members belong to the kind of answer, not the method**: a
+    *Gaussian*, a *sampled* or a *low-rank* posterior. A member its kind
+    cannot give raises :class:`~fips.UnavailableError` (for a property,
+    ``hasattr`` is then False). The table of what each kind gives is in
+    :ref:`posterior-members`. An ensemble's :meth:`sample` returns its updated
+    members, at most as many as it has; a ``"gauss_newton"`` posterior's
+    :attr:`problem` is the problem with the model, as solved. Each method's
+    options are its own class (see :func:`fips.solve`).
 
     Parameters
     ----------
@@ -679,7 +611,7 @@ class Posterior:
     solution : Solution
         What the method kept from the solve, which gives the unlabeled
         arrays (for the analytic method, a factorization:
-        ``fips.methods.analytic.Whitened`` or ``Information``).
+        ``fips.methods._shared.Whitened`` or ``Information``).
     options : Options
         The options of the method, such as
         :class:`fips.methods.analytic.AnalyticOptions`.
@@ -768,21 +700,20 @@ class Posterior:
         linearized = getattr(self._solution, "linearized", None)
         return self._problem if linearized is None else linearized()
 
-    def _optional(self, name: str, feature: str) -> Any:
+    def _optional(self, name: str, feature: str, remedy: str) -> Any:
         """
         Return the solution's optional member `name`.
 
         Raises
         ------
         UnavailableError
-            If the solution does not have it: the method cannot give `feature`.
+            If the solution does not have it: the method cannot give `feature`,
+            and `remedy` says what to do (public names only).
         """
         member = getattr(self._solution, name, None)
         if member is None:
             raise UnavailableError(
-                f"The method that solved this problem cannot give {feature} "
-                f"({type(self._solution).__name__} has no {name}); solve the "
-                "problem again with fips.solve."
+                f"The method that solved this problem cannot give {feature}. {remedy}"
             )
         return member
 
@@ -1005,7 +936,11 @@ class Posterior:
                 f"{given[1]!r}), so the posterior is the analytic one and no "
                 "element sits on a bound."
             )
-        at = self._optional("at_bound", "which state elements sit on a bound")
+        at = self._optional(
+            "at_bound",
+            "which state elements sit on a bound",
+            'Solve with "bounded" and a finite bound.',
+        )
         return pd.Series(
             np.asarray(at(), dtype=bool),
             index=self._problem.prior.index,
@@ -1090,7 +1025,12 @@ class Posterior:
         >>> post.modeled_obs.values.round(3)  # F(x) at the mode, near the data
         array([1.496, 3.003])
         """
-        history = self._optional("iterations", "the steps of an iterated solve")
+        history = self._optional(
+            "iterations",
+            "the steps of an iterated solve",
+            'Only "gauss_newton" with a forward model and "variational" iterate: '
+            "solve with one of them.",
+        )
         d2, cost, *cg = history()
         columns = {
             "d2": np.asarray(d2, dtype=float),
@@ -1139,7 +1079,11 @@ class Posterior:
         --------
         fips.methods.variational.VariationalOptions : ``rank``.
         """
-        spectrum = self._optional("spectrum", "the eigenvalues of a low-rank posterior")
+        spectrum = self._optional(
+            "spectrum",
+            "the eigenvalues of a low-rank posterior",
+            'Solve with "variational".',
+        )
         eigenvalues = np.asarray(spectrum(), dtype=float)
         dofs = eigenvalues / (1.0 + eigenvalues)
         return pd.DataFrame(
@@ -1149,29 +1093,6 @@ class Posterior:
                 "cumulative_dofs": np.cumsum(dofs),
             },
             index=pd.RangeIndex(1, len(eigenvalues) + 1, name="pair"),
-        )
-
-    def _aggregation(self, W: Operator) -> LinearOperator:
-        """
-        Return an aggregation's matrix with its columns in the state's order.
-
-        Raises
-        ------
-        TypeError
-            If `W` is not an Operator.
-        ValueError
-            If its columns do not have exactly the state's labels.
-        """
-        if not isinstance(W, Operator):
-            raise TypeError(
-                f"An aggregation is an Operator, not {type(W).__name__}: build one "
-                "with Operator.from_frame or Operator.from_blocks."
-            )
-        return W._on(
-            W.rows,
-            self._problem.prior.space,
-            "the aggregation",
-            ("its rows", "the state"),
         )
 
     @cached_property
@@ -1250,7 +1171,7 @@ class Posterior:
         """
         if W is None:
             return self._cov
-        values = self._solution.cov(self._aggregation(W))
+        values = self._solution.cov(_aggregation(W, self._problem.prior.space))
         return Covariance._computed(_adopt(values), W.rows, name="posterior_cov")
 
     def _prior_scale(self, W_form: LinearOperator | None) -> np.ndarray:
@@ -1330,7 +1251,11 @@ class Posterior:
         -------
         pandas.DataFrame
             One row per aggregate, on the aggregation's rows (or the state's
-            labels): ``estimate`` (:attr:`estimate`, or ``W`` times it),
+            labels): ``estimate`` (:attr:`estimate`, or ``W`` times it), then,
+            for a sampled posterior only, ``mean`` (:attr:`mean`, or ``W``
+            times it: the mean of the kept draws, which differs from the
+            estimate, the mode; for any other posterior the estimate is the
+            mean and there is no ``mean`` column),
             ``prior_std`` (of the prior the method used, as above),
             ``posterior_std`` and ``reduction``,
             :math:`1 - \sigma_{posterior} / \sigma_{prior}` (a fraction; NaN
@@ -1408,7 +1333,7 @@ class Posterior:
             index = self._problem.prior.index
         else:
             posterior = self.cov(W).variances.values  # checks W against the state
-            W_form = self._aggregation(W)
+            W_form = _aggregation(W, self._problem.prior.space)
             index = W.rows.index
         prior = self._prior_variances(W, W_form)
         scale = self._prior_scale(W_form)
@@ -1420,7 +1345,7 @@ class Posterior:
         estimate = self.estimate.values
         if W_form is not None:
             estimate = np.asarray(W_form @ estimate, dtype=float)
-        return pd.DataFrame(
+        table = pd.DataFrame(
             {
                 "estimate": estimate,
                 "prior_std": prior_std,
@@ -1431,6 +1356,13 @@ class Posterior:
             },
             index=index,
         )
+        if getattr(self._solution, "kept", None) is not None:
+            # W is linear: W times the mean of the draws is the mean of W times the draws.
+            mean = self.mean.values
+            if W_form is not None:
+                mean = np.asarray(W_form @ mean, dtype=float)
+            table.insert(1, "mean", mean)
+        return table
 
     def _lengths(self, draws: np.ndarray) -> tuple[int, ...]:
         """Return the number of each chain's draws among a sampled posterior's kept `draws` (its solution's ``lengths``; without it, one chain of them all)."""
@@ -1461,9 +1393,11 @@ class Posterior:
         - ``r_hat``: the rank-normalized split R-hat, comparing the chains
           (and each chain's halves) in location and spread; near 1 when they
           draw the same distribution, NaN with one chain. Stan and ArviZ ask
-          for under 1.01; fips's own warnings read the split R-hat of the
-          draws themselves at their measured cutoffs (``GaussNewtonOptions``'s
-          ``chains``).
+          for under 1.01;
+        - ``split_r_hat``: the same without the rank-normalization, on the
+          draws themselves. It is the statistic fips's warnings read, at
+          their measured cutoffs (``GaussNewtonOptions``'s ``chains``), so the
+          number a warning quotes is in this column.
 
         Effective numbers well below the number of draws mean the chain
         mixes slowly there: raise ``draws``. Chains that agree are not proof
@@ -1506,13 +1440,11 @@ class Posterior:
         improved R-hat for assessing convergence of MCMC. *Bayesian
         Analysis*, 16(2), 667-718. https://doi.org/10.1214/20-BA1221
         """
-        kept = self._optional("kept", "the checks of its draws (it is not sampled)")
-        draws = kept()
-        index = self._problem.prior.index
-        if W is not None:
-            draws = np.asarray(self._aggregation(W) @ draws, dtype=float)
-            index = W.rows.index
-        return pd.DataFrame(_diagnostics(draws, self._lengths(draws)), index=index)
+        kept = self._optional("kept", "the checks of its draws", _SAMPLED)
+        draws, space = _aggregated(kept(), self._problem.prior.space, W)
+        return pd.DataFrame(
+            _diagnostics(draws, self._lengths(draws)), index=space.index
+        )
 
     def chains(self, W: Operator | None = None) -> pd.DataFrame:
         """
@@ -1553,13 +1485,10 @@ class Posterior:
         to_inference_data : The same draws, for ArviZ.
         diagnostics : The checks of these draws.
         """
-        kept = self._optional("kept", "chains of draws (it is not sampled)")
-        draws, index = kept(), self._problem.prior.index
-        if W is not None:
-            draws = np.asarray(self._aggregation(W) @ draws, dtype=float)
-            index = W.rows.index
+        kept = self._optional("kept", "chains of draws", _SAMPLED)
+        draws, space = _aggregated(kept(), self._problem.prior.space, W)
         return pd.DataFrame(
-            draws, index=index, columns=_chain_draw_index(self._lengths(draws))
+            draws, index=space.index, columns=_chain_draw_index(self._lengths(draws))
         )
 
     @cached_property
@@ -1595,8 +1524,12 @@ class Posterior:
         chains : The draws these are of.
         to_inference_data : These and the draws, for ArviZ.
         """
-        stats = self._optional("stats", "the sampler's record of its draws")()
-        draws = self._optional("kept", "chains of draws (it is not sampled)")()
+        stats = self._optional(
+            "stats",
+            "the sampler's record of its draws",
+            'Only "gauss_newton" with a forward model records it: solve with it.',
+        )()
+        draws = self._optional("kept", "chains of draws", _SAMPLED)()
         return pd.DataFrame(stats, index=_chain_draw_index(self._lengths(draws)))
 
     def to_inference_data(self, W: Operator | None = None) -> "xr.DataTree":
@@ -1652,11 +1585,8 @@ class Posterior:
         diagnostics : ArviZ's checks of them, computed by fips.
         """
         from_dict = _require_arviz()
-        kept = self._optional("kept", "chains of draws (it is not sampled)")
-        draws, space = kept(), self._problem.prior.space
-        if W is not None:
-            draws = np.asarray(self._aggregation(W) @ draws, dtype=float)
-            space = W.rows
+        kept = self._optional("kept", "chains of draws", _SAMPLED)
+        draws, space = _aggregated(kept(), self._problem.prior.space, W)
         lengths = self._lengths(draws)
         chains = _equal_chains(draws, lengths)  # rows x chains x draws
         posterior, dims, coords = {}, {}, {}
@@ -1770,10 +1700,10 @@ class Posterior:
 
         Raises
         ------
+        UnavailableError
+            If the method cannot draw from its posterior.
         TypeError
-            If `W` is not an Operator; or (an :class:`UnavailableError`) the
-            method cannot draw from its posterior (its solution has no
-            ``sample``).
+            If `W` is not an Operator.
         ValueError
             If `n` is not a positive integer (or, for the ensemble method, is
             above its number of members), or the columns of `W` do not have
@@ -1823,12 +1753,16 @@ class Posterior:
         >>> round(float((draws.iloc[0] < 3.0).mean()), 1)  # exactly 0.84 for a Gaussian
         0.8
         """
-        sample = self._optional("sample", "draws from the posterior")
-        if not isinstance(n, numbers.Integral) or isinstance(n, bool) or n < 1:
+        sample = self._optional(
+            "sample",
+            "draws from the posterior",
+            'Solve with a method that draws, such as "analytic".',
+        )
+        if not _is_count(n):
             raise ValueError(
                 f"n is the number of draws, a positive integer, got {n!r}."
             )
-        form = None if W is None else self._aggregation(W)
+        form = None if W is None else _aggregation(W, self._problem.prior.space)
         draws = sample(int(n), np.random.default_rng(rng))
         if form is None:
             values, index = draws, self._problem.prior.index
@@ -1928,11 +1862,11 @@ class Posterior:
 
         Raises
         ------
+        UnavailableError
+            If the method cannot give the blocks of :math:`P` and the
+            self-sensitivity.
         TypeError
-            If `W` is not an Operator, or (an :class:`UnavailableError`) the
-            method cannot give the blocks of :math:`P` and the
-            self-sensitivity (its solution lacks ``innovation_precision`` or
-            ``self_sensitivity``).
+            If `W` is not an Operator.
         ValueError
             If the columns of `W` do not have exactly the state's labels, or
             `by` puts no observation in a group.
@@ -1987,14 +1921,15 @@ class Posterior:
         0    A      0.500            0.500
         1    B      0.707            0.293
         """
+        worth = "the data worth of groups of observations"
         precision = self._optional(
-            "innovation_precision", "the data worth of groups of observations"
+            "innovation_precision",
+            worth,
+            f"It needs an estimate linear in the observations: use {_LINEAR}.",
         )
-        sensitivity = self._optional(
-            "self_sensitivity", "the data worth of groups of observations"
-        )
+        sensitivity = self._optional("self_sensitivity", worth, f"Use {_LINEAR}.")
         groups, positions = _obs_groups(self._problem.obs.index, by)
-        W_form = self._aggregation(W)
+        W_form = _aggregation(W, self._problem.prior.space)
         WK = self._solution.gain(W_form)  # k x m
         var_with = self.cov(W).variances.values
         shares = sensitivity()
@@ -2099,11 +2034,11 @@ class Posterior:
 
         Raises
         ------
+        UnavailableError
+            If the method's estimate is not linear in the observations.
         TypeError
-            If the method's estimate is not linear in the observations (its
-            solution does not set ``estimate_is_linear``; an
-            :class:`UnavailableError`), `forward` or `W` is not an Operator,
-            or `obs_cov` is not a covariance.
+            If `forward` or `W` is not an Operator, or `obs_cov` is not a
+            covariance.
         ValueError
             If the columns of `forward` or `W` do not have exactly the state's
             labels, `obs_cov` is not on the rows of `forward`, or `by` puts
@@ -2165,9 +2100,8 @@ class Posterior:
         if not getattr(self._solution, "estimate_is_linear", False):
             raise UnavailableError(
                 "The method that solved this problem does not give an estimate "
-                f"linear in the observations ({type(self._solution).__name__} does "
-                "not set estimate_is_linear), so adding observations is not a "
-                "rank update of its covariance: solve the problem with them."
+                "linear in the observations, so adding observations is not a "
+                f"rank update of its covariance. Use {_LINEAR}."
             )
         if not isinstance(forward, Operator):
             raise TypeError(
@@ -2178,7 +2112,7 @@ class Posterior:
         H_c = forward._on(candidates, state, "forward", ("the candidates", "the state"))
         R_c = _covariance(obs_cov, candidates, "obs_cov", "the candidates").data
         groups, positions = _obs_groups(candidates.index, by)
-        W_form = self._aggregation(W)
+        W_form = _aggregation(W, self._problem.prior.space)
         k = W_form.shape[0]
         columns = np.arange(len(state))
         var_without, var_with, dofs = [], [], []
@@ -2261,7 +2195,7 @@ class Posterior:
         """
         if W is None:
             return self._averaging_kernel
-        W_form = self._aggregation(W)
+        W_form = _aggregation(W, self._problem.prior.space)
         WK = self._solution.gain(W_form)  # k x m
         HWt = np.asarray(self._linear._operator.data @ W_form.T)  # m x k
         values = _times_pseudo_inverse(WK @ HWt, W_form)
@@ -2330,9 +2264,11 @@ class Posterior:
         by : str, list or pandas.Grouper, optional
             The levels of the observations' labels to group by, as
             :meth:`pandas.DataFrame.groupby` takes them: ``"site"``,
-            ``["site", "block"]``, or ``pd.Grouper(level="obs_time",
-            freq="MS")``. Observations whose block lacks a level are left out
-            of a grouping by it. By default, one row per observation.
+            ``["site", "month"]``, or ``pd.Grouper(level="obs_time",
+            freq="MS")``. A group never spans two blocks, whose variances may
+            be in different units, so the result is indexed by ``block`` and
+            then by these. Observations whose block lacks a level are left
+            out of a grouping by it. By default, one row per observation.
 
         Returns
         -------
@@ -2341,7 +2277,7 @@ class Posterior:
             ``specified`` (the diagonal of :math:`S_z / \gamma`, the
             variances the solve used, or their mean), and ``ratio``
             (diagnosed over specified; near 1 when they agree). Indexed by
-            the observations' labels, or by the groups.
+            the observations' labels, or by ``block`` and the groups.
 
         References
         ----------
@@ -2370,9 +2306,9 @@ class Posterior:
         ...     forward=fips.Operator(np.ones((6, 1)), obs.space, prior.space),
         ... )
         >>> fips.solve(problem).desroziers(by="site").round(3).reset_index()
-          site  diagnosed  specified  ratio
-        0    A      0.083        1.0  0.083
-        1    B      2.321        1.0  2.321
+          block site  diagnosed  specified  ratio
+        0   co2    A      0.083        1.0  0.083
+        1   co2    B      2.321        1.0  2.321
         """
         problem = self._problem
         before = problem.obs.values - problem.predict(problem.prior).values
@@ -2385,7 +2321,8 @@ class Posterior:
             index=problem.obs.index,
         )
         if by is not None:
-            frame = frame.groupby(by).mean()
+            keys = [by] if isinstance(by, (str, pd.Grouper)) else list(by)
+            frame = frame.groupby(["block", *(k for k in keys if k != "block")]).mean()
         frame["ratio"] = frame["diagnosed"] / frame["specified"]
         return frame
 
@@ -2418,13 +2355,22 @@ class Posterior:
         Raises
         ------
         ValueError
-            If `x` does not have exactly the state's labels.
+            If `x` does not have exactly the state's labels, or models no
+            observation (:math:`h = 0`, as the zero prior of most examples
+            does with no offset): the projection onto :math:`h` is then
+            undefined. Pass a state with a nonzero :math:`H x + c`.
         """
         problem = self._problem
         Hx = problem.predict(x).values[:, None]
+        if not Hx.any():
+            raise ValueError(
+                "`leverage` is undefined for a state whose modeled observations "
+                "H x + c are all zero (the projection is onto nothing); pass a "
+                "state with a nonzero H x + c, such as `estimate`."
+            )
         G = self.innovation_cov.dense()
         term = _solve_psd(G, Hx)
-        L = Hx @ inv(Hx.T @ term) @ term.T
+        L = Hx @ term.T / (Hx.T @ term).item()
         space = problem.obs.space
         return Operator(_adopt(L), space, space, name="leverage")
 
@@ -3030,6 +2976,10 @@ class Posterior:
         fit that is off by a constant or a factor scores as well as an exact
         one. :attr:`rmse` measures the misfit itself.
 
+        It pools every observation block, so it means something only when
+        the blocks share units: with two of different scales, the larger
+        one decides it.
+
         The correlation is undefined with fewer than two observations or
         when either the offset-adjusted observations or the fitted values are
         constant. In those cases, this returns NaN without a warning.
@@ -3085,7 +3035,13 @@ class Posterior:
 
     @property
     def rmse(self) -> float:
-        """The root mean square of the observations minus :attr:`modeled_obs`."""
+        """
+        The root mean square of the observations minus :attr:`modeled_obs`.
+
+        It pools every observation block, so it means something only when
+        the blocks share units: with one in ppm and one in ppb, it has
+        neither unit and the ppb block decides it.
+        """
         r = self._problem.obs.values - self.modeled_obs.values
         return float(np.sqrt((r**2).sum() / len(r)))
 
@@ -3101,6 +3057,10 @@ class Posterior:
         those of the prior members, in place of :math:`\operatorname{tr}(S_0)`.
         Observations that tell nothing (no DOFS) give 0, for a sampled
         posterior within the Monte Carlo error of its draws.
+
+        It pools every state block, so it means something only when the
+        blocks share units: the block with the largest prior variances
+        decides it. :meth:`uncertainty` gives each element's reduction.
 
         See Also
         --------
@@ -3125,8 +3085,12 @@ class Posterior:
             One row: ``gamma`` (the regularization factor), ``n_state`` and
             ``n_obs`` (the sizes of the state and of the observations), then
             :attr:`dofs`, :attr:`information_content`, :attr:`chi2`,
-            :attr:`reduced_chi2`, :attr:`r2`, :attr:`rmse` and
-            :attr:`uncertainty_reduction`.
+            :attr:`reduced_chi2`, :attr:`data_misfit`, :attr:`state_misfit`,
+            :attr:`log_evidence`, :attr:`r2`, :attr:`rmse` and
+            :attr:`uncertainty_reduction`. Those last three pool every
+            block, so they mean something only when the blocks share units.
+            A scalar the method cannot give is NaN (the log evidence of an
+            ensemble solve).
 
         See Also
         --------
@@ -3168,18 +3132,27 @@ class Posterior:
         2   10.0  1.987         1.660
         """
         problem = self._problem
-        row = {
-            "gamma": self._gamma,
+        row: dict[str, float] = {
+            "gamma": float(self._gamma),
             "n_state": len(problem.prior),
             "n_obs": len(problem.obs),
-            "dofs": self.dofs,
-            "information_content": self.information_content,
-            "chi2": self.chi2,
-            "reduced_chi2": self.reduced_chi2,
-            "r2": self.r2,
-            "rmse": self.rmse,
-            "uncertainty_reduction": self.uncertainty_reduction,
         }
+        for name in (
+            "dofs",
+            "information_content",
+            "chi2",
+            "reduced_chi2",
+            "data_misfit",
+            "state_misfit",
+            "log_evidence",
+            "r2",
+            "rmse",
+            "uncertainty_reduction",
+        ):
+            try:
+                row[name] = float(getattr(self, name))
+            except UnavailableError:
+                row[name] = np.nan
         return pd.DataFrame([row])
 
     # -- reusing the factorization --------------------------------------------
@@ -3244,7 +3217,12 @@ class Posterior:
         >>> [round(post.with_gamma(g).dofs, 3) for g in (0.1, 1.0, 10.0)]
         [1.25, 1.877, 1.987]
         """
-        sweep = self._optional("with_gamma", "another gamma's posterior")
+        sweep = self._optional(
+            "with_gamma",
+            "another gamma's posterior",
+            "Its linearization depends on gamma: solve again with "
+            'fips.solve(problem, "gauss_newton", gamma=...).',
+        )
         options = dataclasses.replace(self._options, gamma=gamma)
         post = type(self)(self._problem, sweep(options.gamma), options)
         _ = post.estimate
@@ -3280,16 +3258,20 @@ class Posterior:
         ------
         ValueError
             If `obs` does not have exactly the observations' labels.
+        UnavailableError
+            If the method cannot take new observations without solving again.
         TypeError
-            If `obs` is not a Vector; or (an :class:`UnavailableError`) the
-            method cannot take new observations without solving again (its
-            solution has no ``with_data``).
+            If `obs` is not a Vector.
         """
         return self._with_data(obs)
 
     def _with_data(self, obs: Vector, seed: int | None = None) -> "Posterior":
         """Return :meth:`with_data`'s posterior, its sampler (if any) drawing from `seed` instead of the method's."""
-        resolve = self._optional("with_data", "the posterior of other observations")
+        resolve = self._optional(
+            "with_data",
+            "the posterior of other observations",
+            "Solve again on a problem with the new observations.",
+        )
         obs = _vector(obs, "obs")
         problem = self._problem
         space = problem.obs.space
@@ -3459,12 +3441,12 @@ class Posterior:
 
         Raises
         ------
+        UnavailableError
+            If the method's estimate is not linear in the observations.
         TypeError
-            If the method's estimate is not linear in the observations (its
-            solution does not set ``estimate_is_linear``; an
-            :class:`UnavailableError`), or `world` is not a Problem, or
-            `truth` not a Vector, or the world's forward is a forward model
-            (its data are not Gaussian: use :meth:`trials`).
+            If `world` is not a Problem, or `truth` not a Vector, or the
+            world's forward is a forward model (its data are not Gaussian: use
+            :meth:`trials`).
         ValueError
             If the world's observations or, without `W_world`, its state, the
             truth or the columns of `W` do not have exactly this posterior's
@@ -3532,12 +3514,10 @@ class Posterior:
         if not getattr(self._solution, "estimate_is_linear", False):
             raise UnavailableError(
                 "The method that solved this problem does not give an estimate "
-                f"linear in the observations ({type(self._solution).__name__} does "
-                "not set estimate_is_linear), so its error has no closed form: "
-                "measure it by sampling, with Posterior.trials."
+                "linear in the observations, so its error has no closed form. "
+                f"Measure it by sampling with Posterior.trials, or use {_LINEAR}."
             )
-        if not 0.0 < level < 1.0:
-            raise ValueError(f"level must be between 0 and 1, got {level}.")
+        level = _checked_level(level)
         problem = self._problem
         if W_world is not None and W is None:
             raise ValueError(
@@ -3581,7 +3561,7 @@ class Posterior:
             W_form = Ww_form = None  # the per-element case: W = I
             index = state.index
         else:
-            W_form = self._aggregation(W)
+            W_form = _aggregation(W, self._problem.prior.space)
             WK = self._solution.gain(W_form)  # k x m
             Wx0 = np.asarray(W_form @ problem.prior.values)
             posterior_var = self.cov(W).variances.values
@@ -3719,11 +3699,11 @@ class Posterior:
 
         Raises
         ------
+        UnavailableError
+            If the method cannot take new observations.
         TypeError
             If `world` is neither a Problem nor callable, or returns something
-            other than two Vectors; or (an :class:`UnavailableError`) the
-            method cannot take new observations (its solution has no
-            ``with_data``).
+            other than two Vectors.
         ValueError
             If `n` is not a positive integer, or `level` not between 0 and 1;
             if the world's observations do not have exactly this posterior's
@@ -3772,8 +3752,13 @@ class Posterior:
         >>> post.recovery()["std"].round(2).tolist()  # the exact spread
         [0.15, 0.15]
         """
-        resolve = self._optional("with_data", "the posterior of other observations")
-        if not isinstance(n, numbers.Integral) or isinstance(n, bool) or n < 1:
+        # fetched only to raise early; with_data is called again in each trial
+        self._optional(
+            "with_data",
+            "the posterior of other observations",
+            "Solve again on a problem with the new observations.",
+        )
+        if not _is_count(n):
             raise ValueError(
                 f"n is the number of trials, a positive integer, got {n!r}."
             )
@@ -3802,7 +3787,11 @@ class Posterior:
         if W is None:
             W_form, rows_of_W, index = None, state, state.index
         else:
-            W_form, rows_of_W, index = self._aggregation(W), W.rows, W.rows.index
+            W_form, rows_of_W, index = (
+                _aggregation(W, self._problem.prior.space),
+                W.rows,
+                W.rows.index,
+            )
 
         def claims(post: "Posterior") -> np.ndarray:
             """Return the spread `post` claims for each row: the root of its variances."""
@@ -3813,7 +3802,6 @@ class Posterior:
         # depend on the data); any other is asked of each trial's own posterior
         linear = getattr(self._solution, "estimate_is_linear", False)
         claimed = claims(self) if linear else None
-        del resolve  # with_data checks the observations' labels each trial
 
         # a trial's sampler draws from its own seed, made from the method's and the
         # trial's number (so the worlds, drawn from `rng`, are those of before);

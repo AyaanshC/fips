@@ -296,11 +296,11 @@ class Space:
         return self._levels
 
     @cached_property
-    def offsets(self) -> np.ndarray:
+    def _offsets(self) -> np.ndarray:
         """
         Where each block starts in :attr:`index`, and the total length last.
 
-        Block ``k`` is ``offsets[k]:offsets[k + 1]``.
+        Block ``k`` is ``_offsets[k]:_offsets[k + 1]``.
         """
         sizes = [len(index) for index in self._blocks.values()]
         return np.concatenate([[0], np.cumsum(sizes)]).astype(np.intp)
@@ -321,7 +321,7 @@ class Space:
             ``index[space.slice(block)]`` are the block's labels.
         """
         k = self._position(block)
-        return slice(int(self.offsets[k]), int(self.offsets[k + 1]))
+        return slice(int(self._offsets[k]), int(self._offsets[k + 1]))
 
     def select(self, block: str) -> pd.Index:
         """
@@ -356,8 +356,7 @@ class Space:
         """
         # Built from levels and codes, so that a block lacking a level gets
         # code -1 (missing) and the level keeps its dtype. Each level is
-        # sorted, as MultiIndex.from_arrays makes it: pandas 2.0's sort_index
-        # turns a missing code into an invalid cast when it re-sorts a level.
+        # sorted, as MultiIndex.from_arrays makes it.
         blocks = list(self._blocks.values())
         in_order = pd.Index(list(self._blocks), name="block")
         names = _sorted(in_order)
@@ -376,7 +375,7 @@ class Space:
             level_codes = np.full(len(self), -1, dtype=np.intp)
             for k, block_labels in enumerate(labels):
                 if block_labels is not None:
-                    start, stop = self.offsets[k], self.offsets[k + 1]
+                    start, stop = self._offsets[k], self._offsets[k + 1]
                     level_codes[start:stop] = values.get_indexer(block_labels)
             level_values.append(values)
             codes.append(level_codes)
@@ -394,7 +393,7 @@ class Space:
 
     def __len__(self) -> int:
         """Return the number of labels, over every block."""
-        return int(self.offsets[-1])
+        return int(self._offsets[-1])
 
     def __iter__(self) -> Iterator[str]:
         """Iterate over the block names."""
@@ -491,6 +490,8 @@ class Space:
         ValueError
             As :meth:`align` does, naming the spaces as given.
         """
+        if other is self:  # a model's ``x.align(self.cols)``, at every evaluation
+            return np.arange(len(self))
         problems = []
         missing = [b for b in self.names if b not in other]
         extra = [b for b in other.names if b not in self]
